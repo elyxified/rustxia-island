@@ -1,5 +1,13 @@
-//! Hover, drag, and shortcut handoff logic supporting both Caelestia Dashboard
-//! and iOS Dynamic Island floating-pill modes.
+//! Smart Hover Intent, drag, and shortcut handoff logic.
+//!
+//! Key UX fix for iOS Dynamic Island mode:
+//! - Hovering the compact pill or detached metaball bubble NEVER blows open the full hub before you can click!
+//! - Hovering the pill smoothly widens it to reveal inline Smart Action Buttons (`⏮ ⏯ ⏭ ⤢`, `■ Stop`, `⏸/▶`).
+//! - Hovering the detached bubble morphs it into a direct Smart Action Capsule (`● 00:42 ■`, `⏱ 24:46 ⏸`, `📂 3 📋`).
+//! - Clicking the pill body / cover art / `[⤢]` (or dragging down) smoothly wave-expands the full hub.
+//! - Leaving the expanded hub uses a gentle 220ms hysteresis grace period so tiny edge slips don't slam it shut.
+
+use std::time::Instant;
 
 use crate::config::{Config, IslandMode};
 use crate::island::Rect;
@@ -24,8 +32,15 @@ pub struct InteractionState {
     pub shortcut_active: bool,
     pub tab_drag_active: bool,
     pub tab_drag_start_x: f32,
-    /// Tracks pointer press on a Shelf item so dragging > 8px initiates native Wayland Drag-Out.
     pub shelf_drag_candidate: Option<usize>,
+    /// True when pointer is hovering the iOS compact pill (triggers smart-buttons wave stretch).
+    pub hovering_ios_pill: bool,
+    /// True when pointer is hovering the iOS detached metaball bubble (morphs bubble into action capsule).
+    pub hovering_ios_bubble: bool,
+    /// True when pointer is touching the top wake zone while the island is smart-hidden.
+    pub hovering_wake_strip: bool,
+    /// Grace timer before collapsing an expanded iOS hub after pointer leaves.
+    pub ios_leave_grace_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,14 +65,14 @@ impl InteractionState {
             let main_hit = x >= panel.x - 10.0
                 && x <= panel.x + panel.width + 10.0
                 && y >= 0.0
-                && y <= panel.y + panel.height + 12.0;
+                && y <= panel.y + panel.height + 14.0;
             let bub_hit = panel
                 .bubble_rect
                 .map(|b| {
                     x >= b.x - 10.0
                         && x <= b.x + b.w + 10.0
                         && y >= 0.0
-                        && y <= b.y + b.h + 12.0
+                        && y <= b.y + b.h + 14.0
                 })
                 .unwrap_or(false);
             return main_hit || bub_hit;
@@ -79,18 +94,32 @@ impl InteractionState {
         y: f32,
         panel: PanelGeometry,
         cfg: &Config,
+        now: Instant,
     ) -> InteractionAction {
         self.pointer_inside = true;
         self.pointer_x = x;
         self.pointer_y = y;
-        self.evaluate_motion(x, y, panel, cfg)
+        self.ios_leave_grace_at = None;
+        self.evaluate_motion(x, y, panel, cfg, now)
     }
 
-    pub fn on_pointer_leave(&mut self) -> InteractionAction {
+    pub fn on_pointer_leave(&mut self, cfg: &Config, now: Instant) -> InteractionAction {
         self.pointer_inside = false;
         self.pressed = false;
         self.tab_drag_active = false;
         self.shelf_drag_candidate = None;
+        self.hovering_ios_pill = false;
+        self.hovering_ios_bubble = false;
+        self.hovering_wake_strip = false;
+
+        if cfg.mode.style == IslandMode::DynamicIsland {
+            if !self.shortcut_active {
+                // Smooth 220ms grace period before collapsing expanded iOS hub
+                self.ios_leave_grace_at = Some(now);
+            }
+            return InteractionAction::None;
+        }
+
         if !self.shortcut_active {
             InteractionAction::SetOpen(false)
         } else {
@@ -104,10 +133,11 @@ impl InteractionState {
         y: f32,
         panel: PanelGeometry,
         cfg: &Config,
+        now: Instant,
     ) -> InteractionAction {
         self.pointer_x = x;
         self.pointer_y = y;
-        self.evaluate_motion(x, y, panel, cfg)
+        self.evaluate_motion(x, y, panel, cfg, now)
     }
 
     pub fn on_pointer_press(&mut self, x: f32, y: f32) {
@@ -115,6 +145,7 @@ impl InteractionState {
         self.drag_start = (x, y);
         self.pointer_x = x;
         self.pointer_y = y;
+        self.ios_leave_grace_at = None;
     }
 
     pub fn on_pointer_release(&mut self) {
@@ -124,6 +155,7 @@ impl InteractionState {
     }
 
     pub fn on_external_open_changed(&mut self, is_open: bool, panel: PanelGeometry, cfg: &Config) {
+        self.ios_leave_grace_at = None;
         if is_open {
             let in_area = self.pointer_inside
                 && self.in_top_panel(panel, self.pointer_x, self.pointer_y, cfg);
@@ -141,7 +173,55 @@ impl InteractionState {
         y: f32,
         panel: PanelGeometry,
         cfg: &Config,
+        now: Instant,
     ) -> InteractionAction {
+        // === iOS Dynamic Island Smart Hover Intent ===
+        if cfg.mode.style == IslandMode::DynamicIsland {
+            let on_bub = panel
+                .bubble_rect
+                .map(|b| {
+                    x >= b.x - 8.0
+                        && x <= b.x + b.w + 8.0
+                        && y >= 0.0
+                        && y <= b.y + b.h + 10.0
+                })
+                .unwrap_or(false);
+            let on_pill = !on_bub
+                && x >= panel.x - 10.0
+                && x <= panel.x + panel.width + 10.0
+                && y >= 0.0
+                && y <= panel.y + panel.height + 12.0;
+
+            self.hovering_ios_bubble = on_bub;
+            self.hovering_ios_pill = on_pill;
+            self.hovering_wake_strip = y <= 18.0;
+
+            if on_pill || on_bub {
+                self.ios_leave_grace_at = None;
+                if self.shortcut_active {
+                    self.shortcut_active = false;
+                }
+            } else if !self.pressed && !self.shortcut_active && self.ios_leave_grace_at.is_none() {
+                self.ios_leave_grace_at = Some(now);
+            }
+
+            // Still allow explicit vertical drag down/up to open/close!
+            if self.pressed && self.shelf_drag_candidate.is_none() && (on_pill || self.within_panel_width(panel, x, cfg)) {
+                let drag_y = y - self.drag_start.1;
+                if drag_y > 22.0 {
+                    self.shortcut_active = false;
+                    return InteractionAction::SetOpen(true);
+                } else if drag_y < -28.0 {
+                    self.shortcut_active = false;
+                    return InteractionAction::SetOpen(false);
+                }
+            }
+
+            // NEVER auto-blow-open on simple hover in iOS mode — let the user click Smart Buttons cleanly!
+            return InteractionAction::None;
+        }
+
+        // === Caelestia Dashboard Mode (Classic Hover / Drag) ===
         if cfg.trigger.show_on_hover {
             let show = self.in_top_panel(panel, x, y, cfg);
             if !self.shortcut_active {

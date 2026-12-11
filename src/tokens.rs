@@ -349,3 +349,133 @@ pub mod dashboard {
 
     pub const UTILITIES_WIDTH: f32 = 520.0;
 }
+
+
+/// Momentum-preserving damped harmonic spring for wave-like organic motion.
+///
+/// Unlike time-based Beziers, reversing target mid-flight preserves current velocity
+/// for silky, iOS-grade continuous animation without harsh snaps.
+#[derive(Debug, Clone)]
+pub struct SpringValue {
+    current: f32,
+    velocity: f32,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+    epsilon: f32,
+    last_tick: Option<Instant>,
+    active: bool,
+}
+
+#[allow(dead_code)]
+impl SpringValue {
+    pub fn new(initial: f32, stiffness: f32, damping: f32, epsilon: f32) -> Self {
+        Self {
+            current: initial,
+            velocity: 0.0,
+            target: initial,
+            stiffness,
+            damping,
+            epsilon,
+            last_tick: None,
+            active: false,
+        }
+    }
+
+    /// Silky liquid-wave spring with subtle, organic overshoot (ideal for pill width/height/expansion).
+    pub fn wave(initial: f32) -> Self {
+        Self::new(initial, 235.0, 23.0, 0.002)
+    }
+
+    /// Crisp, responsive spring for hover smart-button stretches and metaball splits.
+    pub fn snappy(initial: f32) -> Self {
+        Self::new(initial, 310.0, 27.5, 0.002)
+    }
+
+    /// Critically-damped glide with zero bounce (ideal for seamless auto-hide & visibility).
+    pub fn glide(initial: f32) -> Self {
+        Self::new(initial, 185.0, 26.5, 0.002)
+    }
+
+    pub fn set_target(&mut self, target: f32, now: Instant, anim_scale: f32) {
+        if (self.target - target).abs() < self.epsilon * 0.25 {
+            return;
+        }
+        self.target = target;
+        if anim_scale <= 0.001 {
+            self.current = target;
+            self.velocity = 0.0;
+            self.active = false;
+            self.last_tick = None;
+        } else {
+            if !self.active {
+                self.last_tick = Some(now);
+            }
+            self.active = true;
+        }
+    }
+
+    pub fn set_immediate(&mut self, val: f32) {
+        self.current = val;
+        self.target = val;
+        self.velocity = 0.0;
+        self.active = false;
+        self.last_tick = None;
+    }
+
+    pub fn update(&mut self, now: Instant, anim_scale: f32) -> bool {
+        if !self.active {
+            return false;
+        }
+        if anim_scale <= 0.001 {
+            self.current = self.target;
+            self.velocity = 0.0;
+            self.active = false;
+            self.last_tick = None;
+            return true;
+        }
+
+        let dt_raw = self
+            .last_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(1.0 / 60.0);
+        self.last_tick = Some(now);
+
+        // Clamp dt to 50ms and sub-step 4x so spring stays unconditionally smooth & stable
+        let total_dt = (dt_raw.clamp(0.001, 0.05)) / anim_scale.max(0.2);
+        let sub_dt = total_dt * 0.25;
+
+        for _ in 0..4 {
+            let disp = self.current - self.target;
+            let accel = -self.stiffness * disp - self.damping * self.velocity;
+            self.velocity += accel * sub_dt;
+            self.current += self.velocity * sub_dt;
+        }
+
+        let err = (self.current - self.target).abs();
+        let spd = self.velocity.abs();
+        let pos_eps = self.epsilon.max(self.target.abs() * 0.0005);
+        if err < pos_eps && spd < pos_eps * 4.0 {
+            self.current = self.target;
+            self.velocity = 0.0;
+            self.active = false;
+            self.last_tick = None;
+        }
+        true
+    }
+
+    #[inline]
+    pub fn value(&self) -> f32 {
+        self.current
+    }
+
+    #[inline]
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
+    #[inline]
+    pub fn is_animating(&self) -> bool {
+        self.active
+    }
+}

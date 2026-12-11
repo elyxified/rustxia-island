@@ -124,6 +124,12 @@ pub struct TriggerConfig {
     pub drag_threshold: f32,
     pub hover_strip_height: i32,
     pub horizontal_padding: f32,
+    /// Seamlessly hide the iOS pill when no activity (media/timer/rec/shelf/OSD) is running
+    pub smart_auto_hide: bool,
+    /// Automatically tuck away the island when a fullscreen window is active (Hyprland / Niri)
+    pub hide_in_fullscreen: bool,
+    /// Seconds of inactivity before smart_auto_hide glides the island away
+    pub auto_hide_delay_secs: f32,
 }
 
 impl Default for TriggerConfig {
@@ -133,6 +139,9 @@ impl Default for TriggerConfig {
             drag_threshold: 40.0,
             hover_strip_height: 4,
             horizontal_padding: rounding::EXTRA_LARGE,
+            smart_auto_hide: true,
+            hide_in_fullscreen: true,
+            auto_hide_delay_secs: 3.5,
         }
     }
 }
@@ -250,8 +259,6 @@ impl Config {
         }
     }
 
-    /// Card background alpha respecting `translucent_cards` and `opacity`.
-    #[inline]
     /// Global corner-rounding multiplier derived from `appearance.rounding`:
     /// `0.0` -> `0.0` (every card, button, pill, slider, switch becomes a crisp rectangle),
     /// `28.0` -> `1.0` (default Caelestia / iOS curves), `36.0` -> `1.285`.

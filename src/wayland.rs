@@ -55,7 +55,7 @@ use crate::cava::CavaEngine;
 use crate::config::{Config, IslandMode, MonitorMode, TabId};
 use crate::interaction::{InteractionAction, InteractionState};
 use crate::ipc::{self, IpcCommand, IpcResponse};
-use crate::island::{InteractiveId, IosTab, IslandState};
+use crate::island::{InteractiveId, IosActivitySnapshot, IosTab, IslandState};
 use crate::lyrics::LyricsProvider;
 use crate::media_assets::MediaAssets;
 use crate::renderer::{render_island, Canvas};
@@ -295,8 +295,8 @@ impl AppState {
         };
         self.cava.set_active(need_cava);
 
-        // Non-blocking background polling only when visible
-        if visible {
+        // Non-blocking background polling (always lightweight in iOS mode so music/OSD/fullscreen wakes seamlessly!)
+        if visible || is_ios {
             if is_ios {
                 let _ = self.sys.poll_dash_if_due();
                 self.assets.update_art_url(&self.sys.dash.media_art_url);
@@ -350,13 +350,41 @@ impl AppState {
         }
 
         if is_ios {
+            // Smooth 220ms leave-grace collapse for expanded iOS hub
+            if mon.island.is_open && !mon.island.drag_over_active {
+                if let Some(left_at) = mon.interaction.ios_leave_grace_at {
+                    if now.saturating_duration_since(left_at) >= Duration::from_millis(220) {
+                        mon.interaction.ios_leave_grace_at = None;
+                        mon.island.set_open(false, now, &self.config);
+                    }
+                }
+            }
+
             let has_media = self.sys.dash.media_title != "Nothing Playing";
-            let has_secondary = !self.shelf.is_empty()
-                || self.timer.is_active()
-                || self.sys.utils.recording
-                || self.sys.utils.idle_inhibit;
-            mon.island
-                .sync_ios_targets(&self.config, has_media, has_secondary, now);
+            // Secondary detached metaball bubble splits off when media is primary AND a secondary activity runs
+            let has_secondary = has_media
+                && (!self.shelf.is_empty()
+                    || self.timer.is_active()
+                    || self.sys.utils.recording
+                    || self.sys.utils.idle_inhibit);
+            let act = IosActivitySnapshot {
+                has_media,
+                media_playing: self.sys.dash.media_playing,
+                has_secondary,
+                recording: self.sys.utils.recording,
+                timer_active: self.timer.is_active(),
+                timer_running: self.timer.running,
+                shelf_non_empty: !self.shelf.is_empty(),
+                idle_inhibit: self.sys.utils.idle_inhibit,
+                has_osd: self.sys.active_osd_live().is_some(),
+                fullscreen_active: self.sys.dash.fullscreen_active,
+                pointer_engaged: mon.interaction.pointer_inside
+                    && (mon.interaction.hovering_ios_pill || mon.interaction.hovering_ios_bubble || mon.island.is_open),
+                hovering_pill: mon.interaction.hovering_ios_pill,
+                hovering_bubble: mon.interaction.hovering_ios_bubble,
+                hovering_wake: mon.interaction.hovering_wake_strip,
+            };
+            mon.island.sync_ios_targets(&self.config, act, now);
         }
 
         mon.island.update(now, &self.config);
@@ -414,9 +442,14 @@ impl AppState {
 
         let lyrics_active_60fps = (is_ios && mon.island.is_open && mon.island.ios_tab == IosTab::Media && self.sys.dash.media_playing)
             || (!is_ios && visible && !mon.island.settings_open && active_tab == TabId::Media && (self.cava.is_active() || self.sys.dash.media_playing));
-        let compact_eq_anim = is_ios && !mon.island.is_open && self.sys.dash.media_playing;
-        let keep_animating =
-            mon.island.is_animating() || theme_anim || self.theme.is_animating() || lyrics_active_60fps || compact_eq_anim;
+        let compact_eq_anim = is_ios && visible && !mon.island.is_open && (self.sys.dash.media_playing || self.sys.utils.recording);
+        let grace_pending = is_ios && mon.island.is_open && mon.interaction.ios_leave_grace_at.is_some();
+        let keep_animating = mon.island.is_animating()
+            || theme_anim
+            || self.theme.is_animating()
+            || lyrics_active_60fps
+            || compact_eq_anim
+            || grace_pending;
         mon.needs_redraw = false;
 
         if keep_animating {
@@ -479,8 +512,22 @@ impl AppState {
             InteractiveId::IosSwitchTab(tab) => {
                 self.surfaces[idx].island.set_ios_tab(tab, now, &self.config);
             }
+            InteractiveId::IosExpandHub => {
+                // Choose the smartest default tab based on what's active on the pill!
+                let target_tab = if self.sys.dash.media_title != "Nothing Playing" {
+                    IosTab::Media
+                } else if self.sys.utils.recording || self.timer.is_active() {
+                    IosTab::Tools
+                } else if !self.shelf.is_empty() {
+                    IosTab::Shelf
+                } else {
+                    self.surfaces[idx].island.ios_tab
+                };
+                self.surfaces[idx].island.set_ios_tab(target_tab, now, &self.config);
+                self.surfaces[idx].island.set_open(true, now, &self.config);
+            }
             InteractiveId::IosBubbleClick => {
-                let target_tab = if !self.shelf.is_empty() && !self.timer.running && !self.sys.utils.recording {
+                let target_tab = if !self.shelf.is_empty() && !self.timer.is_active() && !self.sys.utils.recording {
                     IosTab::Shelf
                 } else {
                     IosTab::Tools
@@ -556,6 +603,20 @@ impl AppState {
                 for s in &mut self.surfaces {
                     s.last_input_region = None;
                 }
+            }
+            InteractiveId::ToggleSmartAutoHide => {
+                self.config.trigger.smart_auto_hide = !self.config.trigger.smart_auto_hide;
+                self.save_config_silent();
+                for s in &mut self.surfaces {
+                    s.island.last_awake_at = now;
+                    s.last_input_region = None;
+                }
+                self.schedule_all_redraws(qh);
+            }
+            InteractiveId::ToggleHideInFullscreen => {
+                self.config.trigger.hide_in_fullscreen = !self.config.trigger.hide_in_fullscreen;
+                self.save_config_silent();
+                self.schedule_all_redraws(qh);
             }
             InteractiveId::ToggleIgnoreBrowsers => {
                 self.config.media.ignore_browsers = !self.config.media.ignore_browsers;
@@ -1173,10 +1234,10 @@ pub fn run_daemon() -> Result<()> {
         })
         .map_err(|e| anyhow::anyhow!("Failed to register D&D drop channel: {:?}", e))?;
 
-    // 1 Hz Heartbeat Timer (theme watch, Pomodoro countdown, clock & open island refresh)
+    // 2 Hz Heartbeat Timer (theme watch, Pomodoro countdown, smart auto-hide / wake, & OSD check)
     let qh_timer = qh.clone();
     loop_handle
-        .insert_source(Timer::from_duration(Duration::from_secs(1)), move |_, _, state| {
+        .insert_source(Timer::from_duration(Duration::from_millis(500)), move |_, _, state| {
             let now = Instant::now();
             let theme_changed = state
                 .theme
@@ -1185,6 +1246,12 @@ pub fn run_daemon() -> Result<()> {
             state.sys.sync_recorder_state();
 
             let is_ios = state.config.mode.style == IslandMode::DynamicIsland;
+            let ios_poll_changed = if is_ios {
+                state.sys.poll_dash_if_due()
+            } else {
+                false
+            };
+
             let any_cava_needed = state.surfaces.iter().any(|s| {
                 if is_ios {
                     s.island.is_open && s.island.ios_tab == IosTab::Media && state.sys.dash.media_playing
@@ -1199,16 +1266,21 @@ pub fn run_daemon() -> Result<()> {
             }
 
             for idx in 0..state.surfaces.len() {
-                if theme_changed || timer_ticked || state.surfaces[idx].island.is_visible(&state.config) {
+                if is_ios
+                    || theme_changed
+                    || timer_ticked
+                    || ios_poll_changed
+                    || state.surfaces[idx].island.is_visible(&state.config)
+                {
                     state.schedule_redraw(idx, &qh_timer);
                 }
             }
-            TimeoutAction::ToDuration(Duration::from_secs(1))
+            TimeoutAction::ToDuration(Duration::from_millis(500))
         })
         .map_err(|e| anyhow::anyhow!("Failed to register 1Hz timer: {:?}", e))?;
 
     info!(
-        "rustxia-island v0.5.2 running (mode={}, opacity={}%)",
+        "rustxia-island v0.6.0 running (mode={}, opacity={}%)",
         app.config.mode.style.label(),
         (app.config.appearance.opacity * 100.0).round() as u8
     );
@@ -1661,16 +1733,16 @@ impl PointerHandler for AppState {
                     self.last_active_output = Some(self.surfaces[idx].output_name.clone());
                     let action = self.surfaces[idx]
                         .interaction
-                        .on_pointer_enter(x, y, geom, &self.config);
+                        .on_pointer_enter(x, y, geom, &self.config, now);
                     if let InteractionAction::SetOpen(open) = action {
                         self.surfaces[idx].island.set_open(open, now, &self.config);
-                        dirty = true;
                     }
+                    dirty = true;
                 }
                 PointerEventKind::Leave { .. } => {
                     self.surfaces[idx].island.hovered_target = None;
                     self.surfaces[idx].island.active_slider = None;
-                    let action = self.surfaces[idx].interaction.on_pointer_leave();
+                    let action = self.surfaces[idx].interaction.on_pointer_leave(&self.config, now);
                     if let InteractionAction::SetOpen(open) = action {
                         self.surfaces[idx].island.set_open(open, now, &self.config);
                     }
@@ -1689,14 +1761,23 @@ impl PointerHandler for AppState {
                         self.execute_interactive_action(idx, slider_id, x, now, qh);
                         dirty = true;
                     } else {
+                        let prev_pill = self.surfaces[idx].interaction.hovering_ios_pill;
+                        let prev_bub = self.surfaces[idx].interaction.hovering_ios_bubble;
+                        let prev_wake = self.surfaces[idx].interaction.hovering_wake_strip;
                         let action = self.surfaces[idx]
                             .interaction
-                            .on_pointer_motion(x, y, geom, &self.config);
+                            .on_pointer_motion(x, y, geom, &self.config, now);
                         if let InteractionAction::SetOpen(open) = action {
                             if self.surfaces[idx].island.is_open != open {
                                 self.surfaces[idx].island.set_open(open, now, &self.config);
                                 dirty = true;
                             }
+                        }
+                        if self.surfaces[idx].interaction.hovering_ios_pill != prev_pill
+                            || self.surfaces[idx].interaction.hovering_ios_bubble != prev_bub
+                            || self.surfaces[idx].interaction.hovering_wake_strip != prev_wake
+                        {
+                            dirty = true;
                         }
                     }
 
@@ -1732,6 +1813,8 @@ impl PointerHandler for AppState {
                                 | InteractiveId::IosSwitchTab(_)
                                 | InteractiveId::ToggleSettings
                                 | InteractiveId::SwitchMode(_)
+                                | InteractiveId::IosExpandHub
+                                | InteractiveId::IosBubbleClick
                         ) {
                             self.surfaces[idx]
                                 .island

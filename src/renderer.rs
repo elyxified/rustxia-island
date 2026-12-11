@@ -29,7 +29,7 @@ use crate::cava::{CavaEngine, CAVA_BARS};
 use crate::lyrics::{split_syllable_chars, LyricLine, LyricsProvider, LyricsStatus};
 use crate::media_assets::{MediaAssets, RgbaImage};
 use crate::shapes::{draw_m3_shape, M3ShapeKind};
-use crate::system::{format_mmss, format_throughput, SystemBackend, NET_HISTORY_LEN};
+use crate::system::{format_mmss, format_throughput, OsdKind, SystemBackend, NET_HISTORY_LEN};
 use crate::text::FontEngine;
 use crate::theme::{Palette, Rgba};
 use crate::tokens::{dashboard, font_size, padding, rounding, spacing};
@@ -4431,59 +4431,67 @@ fn draw_ios_dynamic_island(
     timer: &FocusTimer,
     elapsed_sec: f32,
 ) {
+    let vis = island.ios_visibility.value().clamp(0.0, 1.0);
+    if vis <= 0.01 {
+        return;
+    }
+
     let pill = island.island_rect(logical_w, cfg);
     let expand = island.ios_expand.value().clamp(0.0, 1.0);
-    let bubble = island.ios_bubble(logical_w, cfg);
+    let bubble = island.ios_bubble_capsule(logical_w, cfg);
 
-    // Radius morphs smoothly from compact capsule -> expanded card, scaling all the way to 0px rectangle!
+    // Radius morphs smoothly from compact capsule -> expanded card, scaling cleanly down to 0px rectangle!
     let rs = cfg.round_scale();
     let compact_r = (pill.h * 0.5 * rs).min(pill.h * 0.5);
     let expanded_r = cfg.appearance.rounding.clamp(0.0, 36.0).min(pill.h * 0.5);
     let pill_r = (compact_r * (1.0 - expand) + expanded_r * expand).min(pill.h * 0.5);
 
-    // 1. Render floating pill + detached metaball bubble with circular `smin` neck (or crisp squares at 0px)!
+    // 1. Render floating pill + detached metaball capsule with circular `smin` liquid bridge
     draw_floating_pill_metaball(
         canvas,
         pill,
         pill_r,
         bubble,
         rs,
-        palette.surface.with_alpha(cfg.appearance.opacity),
-        palette.outline_variant.with_alpha(if island.drag_over_active { 0.85 } else { 0.34 }),
-        if island.drag_over_active { palette.primary } else { palette.outline_variant },
+        palette.surface.with_alpha(cfg.appearance.opacity * vis),
+        palette
+            .outline_variant
+            .with_alpha((if island.drag_over_active { 0.85 } else { 0.34 }) * vis),
+        if island.drag_over_active {
+            palette.primary.with_alpha(vis)
+        } else {
+            palette.outline_variant.with_alpha(vis)
+        },
         island.drag_over_active,
     );
 
-    // Register detached metaball bubble click hit target
-    if let Some((bcx, bcy, br)) = bubble {
-        if br > 6.0 {
-            let bub_r = Rect {
-                x: bcx - br,
-                y: bcy - br,
-                w: br * 2.0,
-                h: br * 2.0,
-            };
-            register_hit(island, InteractiveId::IosBubbleClick, bub_r, br);
+    // 2. Render Detached Smart Action Capsule (Metaball Bubble)
+    if let Some((bcx, bcy, bhw, bhh)) = bubble {
+        if bhh > 6.0 && bhw > 6.0 {
             draw_ios_detached_bubble_content(
                 canvas,
+                island,
                 bcx,
                 bcy,
-                br,
+                bhw,
+                bhh,
                 palette,
                 fonts,
                 sys,
                 shelf,
                 timer,
+                vis,
                 elapsed_sec,
             );
         }
     }
 
-    // 2. Render either Compact Pill content or Expanded iOS Dynamic Island Hub
-    if expand < 0.35 {
-        let compact_alpha = (1.0 - expand / 0.35).clamp(0.0, 1.0);
+    // 3. Render either Smart Compact Pill (with inline hover buttons / OSD) or Full Expanded Hub
+    if expand < 0.38 {
+        let compact_alpha = ((1.0 - expand / 0.38).clamp(0.0, 1.0)) * vis;
         draw_ios_compact_pill(
             canvas,
+            island,
             pill,
             palette,
             cfg,
@@ -4496,7 +4504,7 @@ fn draw_ios_dynamic_island(
             elapsed_sec,
         );
     } else {
-        let exp_alpha = ((expand - 0.35) / 0.65).clamp(0.0, 1.0);
+        let exp_alpha = (((expand - 0.38) / 0.62).clamp(0.0, 1.0)) * vis;
         draw_ios_expanded_hub(
             canvas,
             pill,
@@ -4521,7 +4529,7 @@ fn draw_floating_pill_metaball(
     canvas: &mut Canvas<'_>,
     pill: Rect,
     pill_r: f32,
-    bubble: Option<(f32, f32, f32)>,
+    bubble: Option<(f32, f32, f32, f32)>,
     round_scale: f32,
     bg_color: Rgba,
     border_col: Rgba,
@@ -4532,7 +4540,7 @@ fn draw_floating_pill_metaball(
     let inv_scale = 1.0 / scale_f;
     let aa_half = 0.65 * inv_scale;
     let metaball_k = 14.0_f32 * round_scale;
-    let bubble_r = bubble.map_or(0.0, |(_, _, br)| (br * round_scale).min(br));
+    let bubble_r = bubble.map_or(0.0, |(_, _, _, bhh)| (bhh * round_scale).min(bhh));
 
     let cx = pill.x + pill.w * 0.5;
     let cy = pill.y + pill.h * 0.5;
@@ -4544,11 +4552,11 @@ fn draw_floating_pill_metaball(
     let mut min_y = pill.y - 3.0;
     let mut max_y = pill.y + pill.h + 3.0;
 
-    if let Some((bcx, bcy, br)) = bubble {
-        min_x = min_x.min(bcx - br - 3.0);
-        max_x = max_x.max(bcx + br + 3.0);
-        min_y = min_y.min(bcy - br - 3.0);
-        max_y = max_y.max(bcy + br + 3.0);
+    if let Some((bcx, bcy, bhw, bhh)) = bubble {
+        min_x = min_x.min(bcx - bhw - 3.0);
+        max_x = max_x.max(bcx + bhw + 3.0);
+        min_y = min_y.min(bcy - bhh - 3.0);
+        max_y = max_y.max(bcy + bhh + 3.0);
     }
 
     let px_x0 = (min_x * scale_f).floor().max(0.0) as i32;
@@ -4556,11 +4564,14 @@ fn draw_floating_pill_metaball(
     let px_y0 = (min_y * scale_f).floor().max(0.0) as i32;
     let px_y1 = (max_y * scale_f).ceil().min(canvas.height as f32) as i32;
 
+    if px_x0 >= px_x1 || px_y0 >= px_y1 {
+        return;
+    }
+
     let solid_px = pack_premul(bg_color, 1.0);
     let border_w = if drag_highlight { 2.0 } else { 1.0 };
     let edge_col = if drag_highlight { highlight_col } else { border_col };
 
-    // Solid interior fast path (zero SDF evaluation in interior of pill!)
     let inset = pill_r.max(border_w + 2.0) + 2.0;
     let in_x0 = ((pill.x + inset) * scale_f).ceil() as i32;
     let in_x1 = ((pill.x + pill.w - inset) * scale_f).floor() as i32;
@@ -4575,19 +4586,25 @@ fn draw_floating_pill_metaball(
         if row_fast {
             for ix in px_x0..in_x0.min(px_x1) {
                 let px = (ix as f32 + 0.5) * inv_scale;
-                let d = eval_floating_pill_metaball_sdf(px, py, cx, cy, hw, hh, pill_r, None, 0.0, metaball_k);
+                let d = eval_floating_pill_metaball_sdf(
+                    px, py, cx, cy, hw, hh, pill_r, None, 0.0, metaball_k,
+                );
                 write_pill_sdf_pixel(canvas, ix, iy, d, aa_half, border_w, bg_color, edge_col, solid_px);
             }
             canvas.fill_span_opaque_or_blend(iy, in_x0, in_x1, solid_px, true);
             for ix in in_x1.max(px_x0)..px_x1 {
                 let px = (ix as f32 + 0.5) * inv_scale;
-                let d = eval_floating_pill_metaball_sdf(px, py, cx, cy, hw, hh, pill_r, None, 0.0, metaball_k);
+                let d = eval_floating_pill_metaball_sdf(
+                    px, py, cx, cy, hw, hh, pill_r, None, 0.0, metaball_k,
+                );
                 write_pill_sdf_pixel(canvas, ix, iy, d, aa_half, border_w, bg_color, edge_col, solid_px);
             }
         } else {
             for ix in px_x0..px_x1 {
                 let px = (ix as f32 + 0.5) * inv_scale;
-                let d = eval_floating_pill_metaball_sdf(px, py, cx, cy, hw, hh, pill_r, bubble, bubble_r, metaball_k);
+                let d = eval_floating_pill_metaball_sdf(
+                    px, py, cx, cy, hw, hh, pill_r, bubble, bubble_r, metaball_k,
+                );
                 write_pill_sdf_pixel(canvas, ix, iy, d, aa_half, border_w, bg_color, edge_col, solid_px);
             }
         }
@@ -4625,59 +4642,203 @@ fn write_pill_sdf_pixel(
     canvas.write_pixel(ix, iy, pack_premul(col, cov));
 }
 
+/// Renders the detached Metaball Smart Action Capsule.
+/// - Calm (`bubble_expand < 0.35`): Compact circular activity indicator.
+/// - Hovered (`bubble_expand >= 0.35`): Stretches seamlessly into an inline Smart Action Capsule
+///   so you can Stop Recording, Pause/Resume Pomodoro, or Copy Shelf files with ONE click
+///   without blowing open the main Dynamic Island!
 #[allow(clippy::too_many_arguments)]
 fn draw_ios_detached_bubble_content(
     canvas: &mut Canvas<'_>,
+    island: &mut IslandState,
     cx: f32,
     cy: f32,
-    r: f32,
+    hw: f32,
+    hh: f32,
     palette: &Palette,
     fonts: &mut FontEngine,
     sys: &SystemBackend,
     shelf: &FileShelf,
     timer: &FocusTimer,
+    vis: f32,
     elapsed_sec: f32,
 ) {
-    let alpha = ((r - 6.0) / 10.0).clamp(0.0, 1.0);
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+    let base_alpha = (((hh - 6.0) / 10.0).clamp(0.0, 1.0)) * vis;
+    if base_alpha <= 0.01 {
+        return;
+    }
+    let b_exp = island.bubble_expand.value().clamp(0.0, 1.0);
+    let bub_r = Rect {
+        x: cx - hw,
+        y: cy - hh,
+        w: hw * 2.0,
+        h: hh * 2.0,
+    };
+
+    if b_exp < 0.35 {
+        let a = base_alpha * (1.0 - b_exp / 0.35).clamp(0.0, 1.0);
+        register_hit(island, InteractiveId::IosBubbleClick, bub_r, hh);
+        if sys.utils.recording {
+            let pulse = 0.45 + 0.55 * ((elapsed_sec * 4.2).sin() * 0.5 + 0.5);
+            canvas.draw_circle(cx, cy, hh * 0.38, palette.error, a * pulse);
+        } else if timer.is_active() {
+            canvas.draw_circle_ring(cx, cy, hh - 4.5, 2.6, palette.surface_container_highest, a);
+            canvas.draw_arc_ring(
+                cx,
+                cy,
+                hh - 4.5,
+                2.6,
+                -90.0,
+                -90.0 + 360.0 * timer.progress().max(0.04),
+                palette.primary,
+                a,
+            );
+            draw_icon(canvas, Icon::Timer, cx, cy, 13.0, palette.primary, a, false);
+        } else if !shelf.is_empty() {
+            draw_icon(canvas, Icon::Folder, cx - 2.0, cy, 13.0, palette.primary, a, true);
+            fonts.draw_text(
+                canvas,
+                &shelf.len().to_string(),
+                cx + 2.0,
+                cy - 7.0,
+                14.0,
+                14.0,
+                10.0,
+                true,
+                palette.on_surface,
+                a,
+                0.5,
+            );
+        } else if sys.utils.idle_inhibit {
+            draw_icon(canvas, Icon::Coffee, cx, cy, 15.0, palette.tertiary, a, false);
+        }
+        return;
+    }
+
+    // Expanded Smart Action Capsule (`[Status / Open Tab]  [Direct Action Button]`)
+    let a = base_alpha * ((b_exp - 0.35) / 0.65).clamp(0.0, 1.0);
+    let btn_s = (bub_r.h - 10.0).clamp(22.0, 28.0);
+    let act_r = Rect {
+        x: bub_r.x + bub_r.w - 5.0 - btn_s,
+        y: cy - btn_s * 0.5,
+        w: btn_s,
+        h: btn_s,
+    };
+    let info_r = Rect {
+        x: bub_r.x,
+        y: bub_r.y,
+        w: (act_r.x - bub_r.x - 2.0).max(20.0),
+        h: bub_r.h,
+    };
+    register_hit(island, InteractiveId::IosBubbleClick, info_r, hh);
+
     if sys.utils.recording {
-        let pulse = 0.45 + 0.55 * ((elapsed_sec * 4.2).sin() * 0.5 + 0.5);
-        canvas.draw_circle(cx, cy, r * 0.38, palette.error, alpha * pulse);
-    } else if timer.is_active() {
-        canvas.draw_circle_ring(cx, cy, r - 4.5, 2.6, palette.surface_container_highest, alpha);
-        canvas.draw_arc_ring(
-            cx,
-            cy,
-            r - 4.5,
-            2.6,
-            -90.0,
-            -90.0 + 360.0 * timer.progress().max(0.04),
-            palette.primary,
-            alpha,
-        );
-        draw_icon(canvas, Icon::Timer, cx, cy, 13.0, palette.primary, alpha, false);
-    } else if !shelf.is_empty() {
-        draw_icon(canvas, Icon::Folder, cx - 2.0, cy, 13.0, palette.primary, alpha, true);
+        let pulse = 0.55 + 0.45 * ((elapsed_sec * 4.2).sin() * 0.5 + 0.5);
+        canvas.draw_circle(bub_r.x + 14.0, cy, 4.0, palette.error, a * pulse);
+        let t_str = sys
+            .utils
+            .record_elapsed_str()
+            .unwrap_or_else(|| "REC".into());
         fonts.draw_text(
             canvas,
-            &shelf.len().to_string(),
-            cx + 2.0,
-            cy - 7.0,
-            14.0,
-            14.0,
-            10.0,
+            &t_str,
+            bub_r.x + 22.0,
+            bub_r.y,
+            (act_r.x - (bub_r.x + 24.0)).max(24.0),
+            bub_r.h,
+            font_size::SMALLER,
             true,
             palette.on_surface,
-            alpha,
-            0.5,
+            a,
+            0.0,
         );
+        // Direct 1-click Stop Recording button!
+        register_hit(island, InteractiveId::ToggleRecord, act_r, btn_s * 0.5);
+        draw_sdf_rect(canvas, act_r.x, act_r.y, act_r.w, act_r.h, [btn_s * 0.5; 4], palette.error, transparent, 0.0, a);
+        draw_state_layer_hover(canvas, island, InteractiveId::ToggleRecord, act_r, btn_s * 0.5, palette.surface, a);
+        draw_icon(canvas, Icon::Stop, act_r.x + btn_s * 0.5, cy, 13.0, palette.surface, a, true);
+    } else if timer.is_active() {
+        draw_icon(canvas, Icon::Timer, bub_r.x + 15.0, cy, 13.0, palette.primary, a, false);
+        fonts.draw_text(
+            canvas,
+            &timer.formatted(),
+            bub_r.x + 25.0,
+            bub_r.y,
+            (act_r.x - (bub_r.x + 27.0)).max(24.0),
+            bub_r.h,
+            font_size::SMALLER,
+            true,
+            palette.on_surface,
+            a,
+            0.0,
+        );
+        // Direct 1-click Pause / Resume Pomodoro Timer button!
+        register_hit(island, InteractiveId::TimerToggle, act_r, btn_s * 0.5);
+        draw_sdf_rect(canvas, act_r.x, act_r.y, act_r.w, act_r.h, [btn_s * 0.5; 4], palette.primary, transparent, 0.0, a);
+        draw_state_layer_hover(canvas, island, InteractiveId::TimerToggle, act_r, btn_s * 0.5, palette.on_primary, a);
+        draw_icon(
+            canvas,
+            if timer.running { Icon::Pause } else { Icon::Play },
+            act_r.x + btn_s * 0.5,
+            cy,
+            13.0,
+            palette.on_primary,
+            a,
+            true,
+        );
+    } else if !shelf.is_empty() {
+        draw_icon(canvas, Icon::Folder, bub_r.x + 15.0, cy, 13.0, palette.primary, a, true);
+        fonts.draw_text(
+            canvas,
+            &format!("{} file{}", shelf.len(), if shelf.len() == 1 { "" } else { "s" }),
+            bub_r.x + 26.0,
+            bub_r.y,
+            (act_r.x - (bub_r.x + 28.0)).max(24.0),
+            bub_r.h,
+            font_size::SMALLER,
+            true,
+            palette.on_surface,
+            a,
+            0.0,
+        );
+        // Direct 1-click Copy All Shelf Files button!
+        register_hit(island, InteractiveId::ShelfCopyAll, act_r, btn_s * 0.5);
+        draw_sdf_rect(canvas, act_r.x, act_r.y, act_r.w, act_r.h, [btn_s * 0.5; 4], palette.secondary_container, transparent, 0.0, a);
+        draw_state_layer_hover(canvas, island, InteractiveId::ShelfCopyAll, act_r, btn_s * 0.5, palette.primary, a);
+        draw_icon(canvas, Icon::Copy, act_r.x + btn_s * 0.5, cy, 13.0, palette.on_primary_container, a, false);
     } else if sys.utils.idle_inhibit {
-        draw_icon(canvas, Icon::Coffee, cx, cy, 15.0, palette.tertiary, alpha, false);
+        draw_icon(canvas, Icon::Coffee, bub_r.x + 15.0, cy, 14.0, palette.tertiary, a, false);
+        fonts.draw_text(
+            canvas,
+            "Awake",
+            bub_r.x + 27.0,
+            bub_r.y,
+            (act_r.x - (bub_r.x + 29.0)).max(24.0),
+            bub_r.h,
+            font_size::SMALLER,
+            true,
+            palette.on_surface,
+            a,
+            0.0,
+        );
+        // Direct 1-click Toggle Keep Awake Off!
+        register_hit(island, InteractiveId::ToggleIdleInhibit, act_r, btn_s * 0.5);
+        draw_sdf_rect(canvas, act_r.x, act_r.y, act_r.w, act_r.h, [btn_s * 0.5; 4], palette.tertiary, transparent, 0.0, a);
+        draw_state_layer_hover(canvas, island, InteractiveId::ToggleIdleInhibit, act_r, btn_s * 0.5, palette.surface, a);
+        draw_icon(canvas, Icon::Stop, act_r.x + btn_s * 0.5, cy, 11.0, palette.surface, a, true);
     }
 }
 
+/// Renders the iOS Compact Pill:
+/// 1. Transient Smart OSD Peek (Volume / Brightness key press)
+/// 2. Media Active Pill -> stretches smoothly on hover to reveal inline `[⏮] [⏯] [⏭] [⤢]` Smart Buttons!
+/// 3. Recording / Timer / Shelf Primary Pill -> inline `[■ Stop]` / `[⏸/▶] [↺]` / `[Copy]` Smart Buttons!
+/// 4. Calm Idle Clock Pill -> hover reveals quick-launch Smart Buttons `[⏱] [📷] [⚙] [⤢]`!
 #[allow(clippy::too_many_arguments)]
 fn draw_ios_compact_pill(
     canvas: &mut Canvas<'_>,
+    island: &mut IslandState,
     pill: Rect,
     palette: &Palette,
     cfg: &Config,
@@ -4689,104 +4850,371 @@ fn draw_ios_compact_pill(
     opacity: f32,
     elapsed_sec: f32,
 ) {
-    let has_media = sys.dash.media_title != "Nothing Playing";
+    if opacity <= 0.01 {
+        return;
+    }
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
     let cy = pill.y + pill.h * 0.5;
 
-    if has_media {
-        // Leading circular album art thumbnail
-        let art_d = (pill.h - 10.0).clamp(18.0, 28.0);
-        let art_cx = pill.x + 8.0 + art_d * 0.5;
-        if let Some(cover) = assets.cover_image() {
-            canvas.draw_rounded_rect_image(&cover, art_cx, cy, art_d, art_d * 0.5, opacity);
-        } else {
-            draw_sdf_rect(canvas, art_cx - art_d * 0.5, cy - art_d * 0.5, art_d, art_d, [art_d * 0.5; 4], palette.primary_container, Rgba::new(0.0, 0.0, 0.0, 0.0), 0.0, opacity);
-            draw_icon(canvas, Icon::MusicNote, art_cx, cy, 13.0, palette.on_primary_container, opacity, true);
-        }
-
-        // Center track title
-        let text_x = art_cx + art_d * 0.5 + 9.0;
-        let eq_w = 34.0;
-        let text_w = (pill.x + pill.w - text_x - eq_w - 14.0).max(40.0);
-        fonts.draw_text(
+    // 1. Transient Smart OSD Peek (Volume / Brightness)
+    if let Some(osd) = sys.active_osd_live() {
+        let icon = match osd.kind {
+            OsdKind::Volume => Icon::VolumeUp,
+            OsdKind::Brightness => Icon::Brightness,
+        };
+        let accent = match osd.kind {
+            OsdKind::Volume => {
+                if osd.muted {
+                    palette.error
+                } else {
+                    palette.primary
+                }
+            }
+            OsdKind::Brightness => palette.tertiary,
+        };
+        draw_icon(canvas, icon, pill.x + 20.0, cy, 16.0, accent, opacity, false);
+        let pct_w = 38.0;
+        let bar_x = pill.x + 36.0;
+        let bar_w = (pill.w - 36.0 - pct_w - 14.0).max(50.0);
+        let bar_h = 7.0;
+        draw_sdf_rect(
             canvas,
-            &sys.dash.media_title,
-            text_x,
-            pill.y,
-            text_w,
-            pill.h,
-            font_size::SMALLER,
-            true,
-            palette.on_surface,
-            opacity,
+            bar_x,
+            cy - bar_h * 0.5,
+            bar_w,
+            bar_h,
+            [bar_h * 0.5; 4],
+            palette.surface_container_highest,
+            transparent,
             0.0,
+            opacity,
         );
-
-        // Trailing 5-bar iOS waveform equalizer (zero extra CPU/process overhead!)
-        let eq_x0 = pill.x + pill.w - 12.0 - eq_w;
-        for b in 0..5 {
-            let phase = elapsed_sec * 6.5 + b as f32 * 1.15;
-            let amp = if sys.dash.media_playing {
-                0.28 + 0.72 * (phase.sin() * 0.5 + 0.5)
-            } else {
-                0.22
-            };
-            let bh = (pill.h * 0.48 * amp).max(4.0);
-            let bx = eq_x0 + b as f32 * 6.5;
-            let col = palette.primary.lerp(palette.tertiary, b as f32 * 0.18);
+        let fill_v = if osd.muted { 0.0 } else { osd.value.clamp(0.0, 1.0) };
+        if fill_v > 0.01 {
             draw_sdf_rect(
                 canvas,
-                bx,
-                cy - bh * 0.5,
-                3.4,
-                bh,
-                [1.7; 4],
-                col,
-                Rgba::new(0.0, 0.0, 0.0, 0.0),
+                bar_x,
+                cy - bar_h * 0.5,
+                (bar_w * fill_v).max(bar_h),
+                bar_h,
+                [bar_h * 0.5; 4],
+                accent,
+                transparent,
                 0.0,
                 opacity,
             );
         }
-    } else {
-        // Minimal idle floating pill: Live Clock + subtle live activity dot/status
-        let now = Local::now();
-        let clock_str = if cfg.appearance.twelve_hour_clock {
-            if cfg.appearance.show_clock_seconds {
-                now.format("%I:%M:%S %p").to_string()
-            } else {
-                now.format("%I:%M %p").to_string()
-            }
-        } else if cfg.appearance.show_clock_seconds {
-            now.format("%H:%M:%S").to_string()
+        let pct_str = if osd.muted {
+            "Mute".into()
         } else {
-            now.format("%H:%M").to_string()
+            format!("{}%", (fill_v * 100.0).round() as u32)
         };
-
-        let dot_col = if sys.utils.recording {
-            palette.error
-        } else if timer.running {
-            palette.primary
-        } else if !shelf.is_empty() {
-            palette.secondary
-        } else {
-            palette.primary.with_alpha(0.75)
-        };
-
-        canvas.draw_circle(pill.x + 18.0, cy, 4.0, dot_col, opacity);
-
-        let right_label = if timer.running {
-            timer.formatted()
-        } else if !shelf.is_empty() {
-            format!("{} file{}", shelf.len(), if shelf.len() == 1 { "" } else { "s" })
-        } else {
-            clock_str
-        };
-
         fonts.draw_text(
             canvas,
-            &right_label,
-            pill.x + 26.0,
+            &pct_str,
+            pill.x + pill.w - pct_w - 10.0,
             pill.y,
-            pill.w - 40.0,
+            pct_w,
+            pill.h,
+            font_size::SMALL,
+            true,
+            palette.on_surface,
+            opacity,
+            1.0,
+        );
+        return;
+    }
+
+    let has_media = sys.dash.media_title != "Nothing Playing";
+    let hover_t = island.pill_hover.value().clamp(0.0, 1.0);
+    let smart_btn_s = (pill.h - 12.0).clamp(22.0, 28.0);
+
+    // 2. Media Active Pill
+    if has_media {
+        let art_d = (pill.h - 10.0).clamp(18.0, 30.0);
+        let art_cx = pill.x + 8.0 + art_d * 0.5;
+        if let Some(cover) = assets.cover_image() {
+            canvas.draw_rounded_rect_image(&cover, art_cx, cy, art_d, art_d * 0.5, opacity);
+        } else {
+            draw_sdf_rect(
+                canvas,
+                art_cx - art_d * 0.5,
+                cy - art_d * 0.5,
+                art_d,
+                art_d,
+                [art_d * 0.5; 4],
+                palette.primary_container,
+                transparent,
+                0.0,
+                opacity,
+            );
+            draw_icon(canvas, Icon::MusicNote, art_cx, cy, 13.0, palette.on_primary_container, opacity, true);
+        }
+
+        let text_x = art_cx + art_d * 0.5 + 9.0;
+
+        if hover_t > 0.35 {
+            // Smart Hover Controls right on the pill: `[⏮] [⏯] [⏭] [⤢]`
+            let btn_a = opacity * ((hover_t - 0.35) / 0.65).clamp(0.0, 1.0);
+            let gap = 4.0;
+            let controls_w = smart_btn_s * 4.0 + gap * 3.0;
+            let ctrl_x0 = pill.x + pill.w - 8.0 - controls_w;
+
+            // Clicking cover art or track title opens the full Media + Glowing Lyrics hub!
+            let expand_body = Rect {
+                x: pill.x,
+                y: pill.y,
+                w: (ctrl_x0 - pill.x - 4.0).max(40.0),
+                h: pill.h,
+            };
+            register_hit(island, InteractiveId::IosExpandHub, expand_body, pill.h * 0.5);
+
+            fonts.draw_text(
+                canvas,
+                &sys.dash.media_title,
+                text_x,
+                pill.y,
+                (ctrl_x0 - text_x - 6.0).max(32.0),
+                pill.h,
+                font_size::SMALLER,
+                true,
+                palette.on_surface,
+                opacity,
+                0.0,
+            );
+
+            let btns = [
+                (InteractiveId::MediaPrev, Icon::SkipPrev, false),
+                (
+                    InteractiveId::MediaPlayPause,
+                    if sys.dash.media_playing {
+                        Icon::Pause
+                    } else {
+                        Icon::Play
+                    },
+                    true,
+                ),
+                (InteractiveId::MediaNext, Icon::SkipNext, false),
+                (InteractiveId::IosExpandHub, Icon::Expand, false),
+            ];
+            for (i, (id, icon, primary_bg)) in btns.iter().enumerate() {
+                let bx = ctrl_x0 + i as f32 * (smart_btn_s + gap);
+                let br = Rect {
+                    x: bx,
+                    y: cy - smart_btn_s * 0.5,
+                    w: smart_btn_s,
+                    h: smart_btn_s,
+                };
+                register_hit(island, *id, br, smart_btn_s * 0.5);
+                let bg = if *primary_bg {
+                    palette.primary
+                } else {
+                    palette.surface_container_high
+                };
+                let fg = if *primary_bg {
+                    palette.on_primary
+                } else {
+                    palette.on_surface
+                };
+                draw_sdf_rect(canvas, br.x, br.y, br.w, br.h, [smart_btn_s * 0.5; 4], bg, transparent, 0.0, btn_a);
+                draw_state_layer_hover(canvas, island, *id, br, smart_btn_s * 0.5, fg, btn_a);
+                draw_icon(canvas, *icon, br.x + smart_btn_s * 0.5, cy, 13.0, fg, btn_a, *primary_bg);
+            }
+        } else {
+            // Calm compact pill: Track title + liquid 5-bar wave equalizer
+            register_hit(island, InteractiveId::IosExpandHub, pill, pill.h * 0.5);
+            let eq_w = 34.0;
+            let text_w = (pill.x + pill.w - text_x - eq_w - 14.0).max(40.0);
+            fonts.draw_text(
+                canvas,
+                &sys.dash.media_title,
+                text_x,
+                pill.y,
+                text_w,
+                pill.h,
+                font_size::SMALLER,
+                true,
+                palette.on_surface,
+                opacity,
+                0.0,
+            );
+
+            let eq_a = opacity * (1.0 - hover_t / 0.35).clamp(0.0, 1.0);
+            let eq_x0 = pill.x + pill.w - 12.0 - eq_w;
+            for b in 0..5 {
+                let phase = elapsed_sec * 6.5 + b as f32 * 1.15;
+                let amp = if sys.dash.media_playing {
+                    0.28 + 0.72 * (phase.sin() * 0.5 + 0.5)
+                } else {
+                    0.22
+                };
+                let bh = (pill.h * 0.48 * amp).max(4.0);
+                let bx = eq_x0 + b as f32 * 6.5;
+                let col = palette.primary.lerp(palette.tertiary, b as f32 * 0.18);
+                draw_sdf_rect(canvas, bx, cy - bh * 0.5, 3.4, bh, [1.7; 4], col, transparent, 0.0, eq_a);
+            }
+        }
+        return;
+    }
+
+    // 3. Primary Non-Media Activity Pill (Recording / Pomodoro Timer / File Shelf)
+    if sys.utils.recording {
+        let pulse = 0.5 + 0.5 * ((elapsed_sec * 4.2).sin() * 0.5 + 0.5);
+        canvas.draw_circle(pill.x + 17.0, cy, 4.5, palette.error, opacity * pulse);
+        let rec_txt = format!(
+            "REC {}",
+            sys.utils.record_elapsed_str().unwrap_or_else(|| "00:00".into())
+        );
+
+        if hover_t > 0.35 {
+            let btn_a = opacity * ((hover_t - 0.35) / 0.65).clamp(0.0, 1.0);
+            let exp_r = Rect {
+                x: pill.x + pill.w - 8.0 - smart_btn_s,
+                y: cy - smart_btn_s * 0.5,
+                w: smart_btn_s,
+                h: smart_btn_s,
+            };
+            let stop_w = 56.0;
+            let stop_r = Rect {
+                x: exp_r.x - 5.0 - stop_w,
+                y: cy - smart_btn_s * 0.5,
+                w: stop_w,
+                h: smart_btn_s,
+            };
+            let info_r = Rect { x: pill.x, y: pill.y, w: (stop_r.x - pill.x - 4.0).max(40.0), h: pill.h };
+            register_hit(island, InteractiveId::IosExpandHub, info_r, pill.h * 0.5);
+            register_hit(island, InteractiveId::ToggleRecord, stop_r, smart_btn_s * 0.5);
+            register_hit(island, InteractiveId::IosExpandHub, exp_r, smart_btn_s * 0.5);
+
+            fonts.draw_text(canvas, &rec_txt, pill.x + 28.0, pill.y, (stop_r.x - pill.x - 32.0).max(40.0), pill.h, font_size::SMALLER, true, palette.on_surface, opacity, 0.0);
+            draw_sdf_rect(canvas, stop_r.x, stop_r.y, stop_r.w, stop_r.h, [smart_btn_s * 0.5; 4], palette.error, transparent, 0.0, btn_a);
+            draw_state_layer_hover(canvas, island, InteractiveId::ToggleRecord, stop_r, smart_btn_s * 0.5, palette.surface, btn_a);
+            fonts.draw_text(canvas, "Stop", stop_r.x, stop_r.y, stop_r.w, stop_r.h, font_size::SMALL, true, palette.surface, btn_a, 0.5);
+
+            draw_sdf_rect(canvas, exp_r.x, exp_r.y, exp_r.w, exp_r.h, [smart_btn_s * 0.5; 4], palette.surface_container_high, transparent, 0.0, btn_a);
+            draw_state_layer_hover(canvas, island, InteractiveId::IosExpandHub, exp_r, smart_btn_s * 0.5, palette.on_surface, btn_a);
+            draw_icon(canvas, Icon::Expand, exp_r.x + smart_btn_s * 0.5, cy, 13.0, palette.on_surface, btn_a, false);
+        } else {
+            register_hit(island, InteractiveId::IosExpandHub, pill, pill.h * 0.5);
+            fonts.draw_text(canvas, &rec_txt, pill.x + 28.0, pill.y, pill.w - 40.0, pill.h, font_size::SMALLER, true, palette.on_surface, opacity, 0.5);
+        }
+        return;
+    }
+
+    if timer.is_active() {
+        draw_icon(canvas, Icon::Timer, pill.x + 18.0, cy, 14.0, palette.primary, opacity, false);
+        let t_txt = timer.formatted();
+
+        if hover_t > 0.35 {
+            let btn_a = opacity * ((hover_t - 0.35) / 0.65).clamp(0.0, 1.0);
+            let gap = 4.0;
+            let exp_r = Rect { x: pill.x + pill.w - 8.0 - smart_btn_s, y: cy - smart_btn_s * 0.5, w: smart_btn_s, h: smart_btn_s };
+            let rst_r = Rect { x: exp_r.x - gap - smart_btn_s, y: cy - smart_btn_s * 0.5, w: smart_btn_s, h: smart_btn_s };
+            let tog_r = Rect { x: rst_r.x - gap - smart_btn_s, y: cy - smart_btn_s * 0.5, w: smart_btn_s, h: smart_btn_s };
+            let info_r = Rect { x: pill.x, y: pill.y, w: (tog_r.x - pill.x - 4.0).max(40.0), h: pill.h };
+
+            register_hit(island, InteractiveId::IosExpandHub, info_r, pill.h * 0.5);
+            register_hit(island, InteractiveId::TimerToggle, tog_r, smart_btn_s * 0.5);
+            register_hit(island, InteractiveId::TimerReset, rst_r, smart_btn_s * 0.5);
+            register_hit(island, InteractiveId::IosExpandHub, exp_r, smart_btn_s * 0.5);
+
+            fonts.draw_text(canvas, &t_txt, pill.x + 30.0, pill.y, (tog_r.x - pill.x - 34.0).max(40.0), pill.h, font_size::NORMAL, true, palette.on_surface, opacity, 0.0);
+
+            draw_sdf_rect(canvas, tog_r.x, tog_r.y, tog_r.w, tog_r.h, [smart_btn_s * 0.5; 4], palette.primary, transparent, 0.0, btn_a);
+            draw_state_layer_hover(canvas, island, InteractiveId::TimerToggle, tog_r, smart_btn_s * 0.5, palette.on_primary, btn_a);
+            draw_icon(canvas, if timer.running { Icon::Pause } else { Icon::Play }, tog_r.x + smart_btn_s * 0.5, cy, 13.0, palette.on_primary, btn_a, true);
+
+            draw_sdf_rect(canvas, rst_r.x, rst_r.y, rst_r.w, rst_r.h, [smart_btn_s * 0.5; 4], palette.surface_container_high, transparent, 0.0, btn_a);
+            draw_state_layer_hover(canvas, island, InteractiveId::TimerReset, rst_r, smart_btn_s * 0.5, palette.error, btn_a);
+            draw_icon(canvas, Icon::Stop, rst_r.x + smart_btn_s * 0.5, cy, 11.0, palette.on_surface_variant, btn_a, true);
+
+            draw_sdf_rect(canvas, exp_r.x, exp_r.y, exp_r.w, exp_r.h, [smart_btn_s * 0.5; 4], palette.surface_container_high, transparent, 0.0, btn_a);
+            draw_state_layer_hover(canvas, island, InteractiveId::IosExpandHub, exp_r, smart_btn_s * 0.5, palette.on_surface, btn_a);
+            draw_icon(canvas, Icon::Expand, exp_r.x + smart_btn_s * 0.5, cy, 13.0, palette.on_surface, btn_a, false);
+        } else {
+            register_hit(island, InteractiveId::IosExpandHub, pill, pill.h * 0.5);
+            fonts.draw_text(canvas, &t_txt, pill.x + 28.0, pill.y, pill.w - 40.0, pill.h, font_size::NORMAL, true, palette.on_surface, opacity, 0.5);
+        }
+        return;
+    }
+
+    if !shelf.is_empty() {
+        draw_icon(canvas, Icon::Folder, pill.x + 18.0, cy, 14.0, palette.primary, opacity, true);
+        let sh_txt = format!("{} file{}", shelf.len(), if shelf.len() == 1 { "" } else { "s" });
+
+        if hover_t > 0.35 {
+            let btn_a = opacity * ((hover_t - 0.35) / 0.65).clamp(0.0, 1.0);
+            let exp_r = Rect { x: pill.x + pill.w - 8.0 - smart_btn_s, y: cy - smart_btn_s * 0.5, w: smart_btn_s, h: smart_btn_s };
+            let cpy_r = Rect { x: exp_r.x - 5.0 - smart_btn_s, y: cy - smart_btn_s * 0.5, w: smart_btn_s, h: smart_btn_s };
+            let info_r = Rect { x: pill.x, y: pill.y, w: (cpy_r.x - pill.x - 4.0).max(40.0), h: pill.h };
+
+            register_hit(island, InteractiveId::IosExpandHub, info_r, pill.h * 0.5);
+            register_hit(island, InteractiveId::ShelfCopyAll, cpy_r, smart_btn_s * 0.5);
+            register_hit(island, InteractiveId::IosExpandHub, exp_r, smart_btn_s * 0.5);
+
+            fonts.draw_text(canvas, &sh_txt, pill.x + 32.0, pill.y, (cpy_r.x - pill.x - 36.0).max(40.0), pill.h, font_size::SMALLER, true, palette.on_surface, opacity, 0.0);
+            draw_sdf_rect(canvas, cpy_r.x, cpy_r.y, cpy_r.w, cpy_r.h, [smart_btn_s * 0.5; 4], palette.primary_container, transparent, 0.0, btn_a);
+            draw_state_layer_hover(canvas, island, InteractiveId::ShelfCopyAll, cpy_r, smart_btn_s * 0.5, palette.primary, btn_a);
+            draw_icon(canvas, Icon::Copy, cpy_r.x + smart_btn_s * 0.5, cy, 13.0, palette.on_primary_container, btn_a, false);
+
+            draw_sdf_rect(canvas, exp_r.x, exp_r.y, exp_r.w, exp_r.h, [smart_btn_s * 0.5; 4], palette.surface_container_high, transparent, 0.0, btn_a);
+            draw_state_layer_hover(canvas, island, InteractiveId::IosExpandHub, exp_r, smart_btn_s * 0.5, palette.on_surface, btn_a);
+            draw_icon(canvas, Icon::Expand, exp_r.x + smart_btn_s * 0.5, cy, 13.0, palette.on_surface, btn_a, false);
+        } else {
+            register_hit(island, InteractiveId::IosExpandHub, pill, pill.h * 0.5);
+            fonts.draw_text(canvas, &sh_txt, pill.x + 28.0, pill.y, pill.w - 40.0, pill.h, font_size::SMALLER, true, palette.on_surface, opacity, 0.5);
+        }
+        return;
+    }
+
+    // 4. Calm Idle Clock Pill -> Hover reveals Quick Smart Launchers (`[📷] [⚙] [⤢]`)
+    let now = Local::now();
+    let clock_str = if cfg.appearance.twelve_hour_clock {
+        if cfg.appearance.show_clock_seconds {
+            now.format("%I:%M:%S %p").to_string()
+        } else {
+            now.format("%I:%M %p").to_string()
+        }
+    } else if cfg.appearance.show_clock_seconds {
+        now.format("%H:%M:%S").to_string()
+    } else {
+        now.format("%H:%M").to_string()
+    };
+
+    canvas.draw_circle(pill.x + 17.0, cy, 3.8, palette.primary.with_alpha(0.8), opacity);
+
+    if hover_t > 0.35 {
+        let btn_a = opacity * ((hover_t - 0.35) / 0.65).clamp(0.0, 1.0);
+        let gap = 4.0;
+        let controls_w = smart_btn_s * 3.0 + gap * 2.0;
+        let ctrl_x0 = pill.x + pill.w - 8.0 - controls_w;
+
+        let info_r = Rect { x: pill.x, y: pill.y, w: (ctrl_x0 - pill.x - 4.0).max(40.0), h: pill.h };
+        register_hit(island, InteractiveId::IosExpandHub, info_r, pill.h * 0.5);
+
+        fonts.draw_text(canvas, &clock_str, pill.x + 27.0, pill.y, (ctrl_x0 - pill.x - 30.0).max(40.0), pill.h, font_size::NORMAL, true, palette.on_surface, opacity, 0.0);
+
+        let quick = [
+            (InteractiveId::ToolScreenshot, Icon::Camera),
+            (InteractiveId::ToggleSettings, Icon::Settings),
+            (InteractiveId::IosExpandHub, Icon::Expand),
+        ];
+        for (i, (id, icon)) in quick.iter().enumerate() {
+            let bx = ctrl_x0 + i as f32 * (smart_btn_s + gap);
+            let br = Rect { x: bx, y: cy - smart_btn_s * 0.5, w: smart_btn_s, h: smart_btn_s };
+            register_hit(island, *id, br, smart_btn_s * 0.5);
+            draw_sdf_rect(canvas, br.x, br.y, br.w, br.h, [smart_btn_s * 0.5; 4], palette.surface_container_high, transparent, 0.0, btn_a);
+            draw_state_layer_hover(canvas, island, *id, br, smart_btn_s * 0.5, palette.primary, btn_a);
+            draw_icon(canvas, *icon, br.x + smart_btn_s * 0.5, cy, 13.0, palette.on_surface, btn_a, false);
+        }
+    } else {
+        register_hit(island, InteractiveId::IosExpandHub, pill, pill.h * 0.5);
+        fonts.draw_text(
+            canvas,
+            &clock_str,
+            pill.x + 24.0,
+            pill.y,
+            pill.w - 36.0,
             pill.h,
             font_size::NORMAL,
             true,
@@ -4797,7 +5225,6 @@ fn draw_ios_compact_pill(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_ios_expanded_hub(
     canvas: &mut Canvas<'_>,
     pill: Rect,
@@ -5844,9 +6271,9 @@ fn draw_settings_panel(
     let r_iw = right_card.w - pad * 2.0;
     let rows = [
         (InteractiveId::ToggleTranslucentCards, "Frosted Glass Cards", cfg.appearance.translucent_cards),
-        (InteractiveId::ToggleHoverOpen, "Hover to Open", cfg.trigger.show_on_hover),
+        (InteractiveId::ToggleSmartAutoHide, "Smart Auto-Hide", cfg.trigger.smart_auto_hide),
+        (InteractiveId::ToggleHideInFullscreen, "Hide in Fullscreen", cfg.trigger.hide_in_fullscreen),
         (InteractiveId::ToggleIgnoreBrowsers, "Ignore Browser (YT)", cfg.media.ignore_browsers),
-        (InteractiveId::Toggle12hClock, "12-Hour Clock", cfg.appearance.twelve_hour_clock),
     ];
 
     let mut ry = right_card.y + 10.0;

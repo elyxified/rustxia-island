@@ -16,6 +16,11 @@ show_on_hover = true
 drag_threshold = 40.0
 hover_strip_height = 4
 horizontal_padding = 28.0
+# Hide iOS pill smoothly when idle (no music/timer/recording/shelf)
+smart_auto_hide = true
+# Hide island automatically when watching fullscreen video or gaming
+hide_in_fullscreen = true
+auto_hide_delay_secs = 3.5
 
 [appearance]
 smoothing = 24.0

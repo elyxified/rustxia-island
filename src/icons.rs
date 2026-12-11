@@ -47,6 +47,7 @@ pub enum Icon {
     Pipette,
     Expand,
     Plus,
+    Stop,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -318,6 +319,10 @@ pub fn draw_icon(
             canvas.draw_line(cx - s * 0.28, cy - s * 0.28, cx - s * 0.28, cy - s * 0.04, stroke, color, opacity);
             canvas.draw_line(cx + s * 0.28, cy + s * 0.28, cx + s * 0.04, cy + s * 0.28, stroke, color, opacity);
             canvas.draw_line(cx + s * 0.28, cy + s * 0.28, cx + s * 0.28, cy + s * 0.04, stroke, color, opacity);
+        }
+        Icon::Stop => {
+            let sz = s * 0.52;
+            draw_sdf_rect(canvas, cx - sz * 0.5, cy - sz * 0.5, sz, sz, [3.0; 4], color, transparent, 0.0, opacity);
         }
         Icon::Plus => {
             draw_sdf_rect(canvas, cx - s * 0.28, cy - stroke * 0.5, s * 0.56, stroke, [1.0; 4], color, transparent, 0.0, opacity);

@@ -17,6 +17,21 @@ use chrono::{Datelike, Local, NaiveDate};
 pub const NET_HISTORY_LEN: usize = 45;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsdKind {
+    Volume,
+    Brightness,
+}
+
+#[derive(Debug, Clone)]
+pub struct OsdState {
+    pub kind: OsdKind,
+    pub value: f32,
+    pub muted: bool,
+    pub expires_at: Instant,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecorderBackend {
     KdeSpectacle,
     GpuScreenRecorder,
@@ -103,6 +118,7 @@ pub struct DashTelemetry {
     pub media_polled_at: Instant,
     pub mpris_players: Vec<String>,
     pub active_mpris_player: String,
+    pub fullscreen_active: bool,
 }
 
 impl Default for DashTelemetry {
@@ -142,6 +158,7 @@ impl Default for DashTelemetry {
             media_polled_at: Instant::now(),
             mpris_players: Vec::new(),
             active_mpris_player: String::new(),
+            fullscreen_active: false,
         }
     }
 }
@@ -207,6 +224,14 @@ pub struct UtilitiesState {
     pub record_status: String,
 }
 
+impl UtilitiesState {
+    pub fn record_elapsed_str(&self) -> Option<String> {
+        let started = self.record_started?;
+        let secs = started.elapsed().as_secs();
+        Some(format!("{:02}:{:02}", secs / 60, secs % 60))
+    }
+}
+
 impl Default for UtilitiesState {
     fn default() -> Self {
         let backend = RecorderBackend::detect();
@@ -259,6 +284,10 @@ pub struct SystemBackend {
     bg_dash_busy: Arc<std::sync::atomic::AtomicBool>,
     pub preferred_player: String,
     pub ignore_browsers: bool,
+    pub active_osd: Option<OsdState>,
+    last_known_vol: Option<(f32, bool)>,
+    last_known_bri: Option<f32>,
+    bg_osd: Arc<Mutex<Option<(Option<(f32, bool)>, Option<f32>, bool)>>>,
 }
 
 impl SystemBackend {
@@ -287,6 +316,10 @@ impl SystemBackend {
             bg_dash_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             preferred_player: "auto".into(),
             ignore_browsers: false,
+            active_osd: None,
+            last_known_vol: None,
+            last_known_bri: None,
+            bg_osd: Arc::new(Mutex::new(None)),
         };
         backend.refresh_dash_now();
         backend.refresh_utils_now();
@@ -362,7 +395,45 @@ impl SystemBackend {
             }
         }
 
-        if self.last_dash_poll.elapsed() < Duration::from_millis(950) {
+        let osd_snap = self.bg_osd.lock().ok().and_then(|mut g| g.take());
+        if let Some((vol_opt, bri_opt, is_fs)) = osd_snap {
+                self.dash.fullscreen_active = is_fs;
+                if let Some((v, m)) = vol_opt {
+                    if let Some((pv, pm)) = self.last_known_vol {
+                        if (v - pv).abs() > 0.015 || m != pm {
+                            self.utils.volume_pct = v;
+                            self.utils.volume_muted = m;
+                            self.trigger_osd(OsdKind::Volume, v, m);
+                            updated = true;
+                        }
+                    } else {
+                        self.utils.volume_pct = v;
+                        self.utils.volume_muted = m;
+                    }
+                    self.last_known_vol = Some((v, m));
+                }
+                if let Some(b) = bri_opt {
+                    if let Some(pb) = self.last_known_bri {
+                        if (b - pb).abs() > 0.015 {
+                            self.utils.brightness_pct = b;
+                            self.trigger_osd(OsdKind::Brightness, b, false);
+                            updated = true;
+                        }
+                    } else {
+                        self.utils.brightness_pct = b;
+                    }
+                    self.last_known_bri = Some(b);
+                }
+        }
+
+        if let Some(ref osd) = self.active_osd {
+            if Instant::now() >= osd.expires_at {
+                self.active_osd = None;
+                updated = true;
+            }
+        }
+
+        if self.last_dash_poll.elapsed() < Duration::from_millis(650) {
             return updated;
         }
 
@@ -412,6 +483,7 @@ impl SystemBackend {
         // Spawn non-blocking background fetch for subprocesses (`playerctl` + `df`)
         if !self.bg_dash_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let slot = Arc::clone(&self.bg_dash);
+            let osd_slot = Arc::clone(&self.bg_osd);
             let busy = Arc::clone(&self.bg_dash_busy);
             let pref = self.preferred_player.clone();
             let ign_br = self.ignore_browsers;
@@ -424,8 +496,14 @@ impl SystemBackend {
                     tmp.storage_used_gib = su;
                     tmp.storage_total_gib = st;
                     poll_mpris(&mut tmp, &pref, ign_br);
+                    let vol = read_volume_quick();
+                    let bri = read_brightness_quick();
+                    let is_fs = query_fullscreen_active();
                     if let Ok(mut g) = slot.lock() {
                         *g = Some(tmp);
+                    }
+                    if let Ok(mut og) = osd_slot.lock() {
+                        *og = Some((vol, bri, is_fs));
                     }
                     busy.store(false, std::sync::atomic::Ordering::SeqCst);
                 })
@@ -693,9 +771,25 @@ impl SystemBackend {
             .spawn();
     }
 
+    pub fn trigger_osd(&mut self, kind: OsdKind, value: f32, muted: bool) {
+        self.active_osd = Some(OsdState {
+            kind,
+            value: value.clamp(0.0, 1.0),
+            muted,
+            expires_at: Instant::now() + Duration::from_millis(1850),
+        });
+    }
+
+    pub fn active_osd_live(&self) -> Option<&OsdState> {
+        self.active_osd
+            .as_ref()
+            .filter(|o| Instant::now() < o.expires_at)
+    }
+
     pub fn set_volume(&mut self, pct: f32) {
         let clamped = pct.clamp(0.0, 1.0);
         self.utils.volume_pct = clamped;
+        self.last_known_vol = Some((clamped, self.utils.volume_muted));
         let _ = Command::new("wpctl")
             .args([
                 "set-volume",
@@ -708,6 +802,7 @@ impl SystemBackend {
     pub fn set_brightness(&mut self, pct: f32) {
         let clamped = pct.clamp(0.02, 1.0);
         self.utils.brightness_pct = clamped;
+        self.last_known_bri = Some(clamped);
         let _ = Command::new("brightnessctl")
             .args(["set", &format!("{}%", (clamped * 100.0).round() as u32)])
             .spawn();
@@ -1700,4 +1795,68 @@ fn clear_media(dash: &mut DashTelemetry) {
     dash.media_pos_sec = 0.0;
     dash.media_len_sec = 0.0;
     dash.media_progress = 0.0;
+}
+
+fn read_volume_quick() -> Option<(f32, bool)> {
+    let out = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    let muted = s.contains("[MUTED]");
+    let val = s
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse::<f32>().ok())?
+        .clamp(0.0, 1.5);
+    Some((val, muted))
+}
+
+fn read_brightness_quick() -> Option<f32> {
+    let cur = Command::new("brightnessctl").arg("g").output().ok()?;
+    let max = Command::new("brightnessctl").arg("m").output().ok()?;
+    if !cur.status.success() || !max.status.success() {
+        return None;
+    }
+    let c = String::from_utf8_lossy(&cur.stdout).trim().parse::<f32>().ok()?;
+    let m = String::from_utf8_lossy(&max.stdout)
+        .trim()
+        .parse::<f32>()
+        .ok()?
+        .max(1.0);
+    Some((c / m).clamp(0.02, 1.0))
+}
+
+/// Checks if the focused window is fullscreen on Hyprland or Niri (runs off the UI thread).
+fn query_fullscreen_active() -> bool {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        if let Ok(out) = Command::new("hyprctl").args(["activewindow", "-j"]).output() {
+            if out.status.success() {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    if let Some(fs) = val.get("fullscreen") {
+                        if fs.as_bool() == Some(true) || fs.as_i64().unwrap_or(0) > 0 {
+                            return true;
+                        }
+                    }
+                    if val.get("fullscreenClient").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+    } else if std::env::var_os("NIRI_SOCKET").is_some() {
+        if let Ok(out) = Command::new("niri").args(["msg", "-j", "focused-window"]).output() {
+            if out.status.success() {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    if val.get("is_fullscreen").and_then(|v| v.as_bool()) == Some(true) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }

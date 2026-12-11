@@ -1,13 +1,13 @@
-//! Dual-mode Island State Machine supporting:
-//! - **iOS Dynamic Island Mode**: Floating compact pill + liquid metaball split bubble -> Expanded Hub
-//!   (Now Playing & Glowing Lyrics, Session Drag-and-Drop File Shelf, Pomodoro Timer & Tools, Settings)
-//! - **Caelestia Dashboard Mode**: Top-edge concave SDF dashboard with Settings gear button
+//! Dual-mode Island State Machine with Wave Spring Physics, Smart Compact Actions,
+//! Detached Smart Action Capsule, and Seamless Auto-Hide / Wake.
 
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, IslandMode, TabId};
 use crate::interaction::PanelGeometry;
-use crate::tokens::{dashboard, durations, font_size, padding, rounding, spacing, AnimValue, CurveKind};
+use crate::tokens::{
+    dashboard, durations, font_size, padding, rounding, spacing, AnimValue, CurveKind, SpringValue,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Rect {
@@ -43,12 +43,41 @@ impl IosTab {
 
     pub fn expanded_size(self) -> (f32, f32) {
         match self {
-            // Spacious enough for cover art + controls + glowing multi-line word-wrapped lyrics!
             Self::Media => (680.0, 304.0),
             Self::Shelf => (560.0, 296.0),
             Self::Tools => (580.0, 308.0),
             Self::Settings => (580.0, 364.0),
         }
+    }
+}
+
+/// Summary of active live activities feeding the iOS Dynamic Island wave & auto-hide logic.
+#[derive(Debug, Clone, Copy)]
+pub struct IosActivitySnapshot {
+    pub has_media: bool,
+    pub media_playing: bool,
+    pub has_secondary: bool,
+    pub recording: bool,
+    pub timer_active: bool,
+    pub timer_running: bool,
+    pub shelf_non_empty: bool,
+    pub idle_inhibit: bool,
+    pub has_osd: bool,
+    pub fullscreen_active: bool,
+    pub pointer_engaged: bool,
+    pub hovering_pill: bool,
+    pub hovering_bubble: bool,
+    pub hovering_wake: bool,
+}
+
+impl IosActivitySnapshot {
+    pub fn has_any_live_activity(&self) -> bool {
+        self.media_playing
+            || self.recording
+            || self.timer_running
+            || self.shelf_non_empty
+            || self.idle_inhibit
+            || self.has_osd
     }
 }
 
@@ -108,6 +137,7 @@ pub enum InteractiveId {
     Tab(usize),
     ToggleSettings,
     IosSwitchTab(IosTab),
+    IosExpandHub,
     IosBubbleClick,
     SwitchMode(IslandMode),
     // Settings controls
@@ -117,6 +147,8 @@ pub enum InteractiveId {
     SliderRounding,
     SliderTopOffset,
     ToggleHoverOpen,
+    ToggleSmartAutoHide,
+    ToggleHideInFullscreen,
     Toggle12hClock,
     ToggleClockSeconds,
     SyncNoctaliaNow,
@@ -177,14 +209,24 @@ pub struct IslandState {
     pub ripples: Vec<RippleEffect>,
     pub hit_targets: Vec<HitTarget>,
 
+    /// Last time any activity or user hover kept the iOS island awake.
+    pub last_awake_at: Instant,
+
     /// Caelestia mode slide scale (0.0 open <-> 1.0 closed)
     pub offset_scale: AnimValue,
-    /// iOS Dynamic Island expansion progress (0.0 compact pill <-> 1.0 expanded card)
-    pub ios_expand: AnimValue,
-    /// iOS Dynamic Island secondary metaball bubble separation (0.0 tucked <-> 1.0 detached)
-    pub bubble_sep: AnimValue,
-    pub width: AnimValue,
-    pub height: AnimValue,
+    /// iOS Dynamic Island expansion wave spring (0.0 compact pill <-> 1.0 expanded hub)
+    pub ios_expand: SpringValue,
+    /// iOS Dynamic Island seamless visibility spring (1.0 visible <-> 0.0 smart-hidden)
+    pub ios_visibility: SpringValue,
+    /// iOS compact pill hover smart-actions wave stretch (0.0 calm <-> 1.0 smart buttons shown)
+    pub pill_hover: SpringValue,
+    /// iOS secondary metaball bubble separation (0.0 tucked <-> 1.0 detached)
+    pub bubble_sep: SpringValue,
+    /// iOS detached bubble hover stretch into inline Smart Action Capsule (0.0 circle <-> 1.0 pill)
+    pub bubble_expand: SpringValue,
+
+    pub width: SpringValue,
+    pub height: SpringValue,
     pub indicator_pos: AnimValue,
     pub indicator_width: AnimValue,
     pub cpu_anim: AnimValue,
@@ -214,31 +256,19 @@ impl IslandState {
             active_slider: None,
             ripples: Vec::new(),
             hit_targets: Vec::with_capacity(48),
+            last_awake_at: Instant::now(),
             offset_scale: AnimValue::new(
                 1.0,
                 durations::EXPRESSIVE_DEFAULT_SPATIAL,
                 CurveKind::ExpressiveDefaultSpatial,
             ),
-            ios_expand: AnimValue::new(
-                0.0,
-                durations::EXPRESSIVE_FAST_SPATIAL,
-                CurveKind::ExpressiveFastSpatial,
-            ),
-            bubble_sep: AnimValue::new(
-                0.0,
-                durations::EXPRESSIVE_DEFAULT_SPATIAL,
-                CurveKind::ExpressiveDefaultSpatial,
-            ),
-            width: AnimValue::new(
-                init_w,
-                durations::EXPRESSIVE_FAST_SPATIAL,
-                CurveKind::ExpressiveFastSpatial,
-            ),
-            height: AnimValue::new(
-                init_h,
-                durations::EXPRESSIVE_FAST_SPATIAL,
-                CurveKind::ExpressiveFastSpatial,
-            ),
+            ios_expand: SpringValue::wave(0.0),
+            ios_visibility: SpringValue::glide(1.0),
+            pill_hover: SpringValue::snappy(0.0),
+            bubble_sep: SpringValue::wave(0.0),
+            bubble_expand: SpringValue::snappy(0.0),
+            width: SpringValue::wave(init_w),
+            height: SpringValue::wave(init_h),
             indicator_pos: AnimValue::new(
                 tab_idx as f32,
                 durations::EXPRESSIVE_FAST_SPATIAL,
@@ -287,21 +317,56 @@ impl IslandState {
         (max_w, max_h)
     }
 
-    /// Updates iOS Dynamic Island target pill/expanded dimensions & metaball split bubble.
-    pub fn sync_ios_targets(
-        &mut self,
-        cfg: &Config,
-        has_media: bool,
-        has_secondary_activity: bool,
-        now: Instant,
-    ) {
+    /// Updates iOS Dynamic Island wave spring targets:
+    /// - Smart Auto-Hide & Fullscreen Auto-Hide (`ios_visibility`)
+    /// - Compact Smart Buttons stretch (`pill_hover`)
+    /// - Detached Metaball Smart Action Capsule (`bubble_sep` & `bubble_expand`)
+    pub fn sync_ios_targets(&mut self, cfg: &Config, act: IosActivitySnapshot, now: Instant) {
         if cfg.mode.style != IslandMode::DynamicIsland {
             return;
         }
         let scale = cfg.appearance.anim_scale;
         let expanded = self.is_open || self.drag_over_active;
+
+        // Track last active moment so smart auto-hide waits calmly before tucking away
+        if expanded || act.pointer_engaged || act.hovering_wake || act.has_any_live_activity() {
+            self.last_awake_at = now;
+        }
+
+        // Seamless visibility rule:
+        // 1. Always visible when expanded, dragging files, hovering wake/pill/bubble, or OSD peeking.
+        // 2. Hidden in fullscreen if `hide_in_fullscreen` is on (unless user intentionally wakes it!).
+        // 3. Hidden when completely idle for `auto_hide_delay_secs` if `smart_auto_hide` is on.
+        let user_woke = expanded || act.pointer_engaged || act.hovering_wake;
+        let want_visible = if user_woke || act.has_osd {
+            true
+        } else if cfg.trigger.hide_in_fullscreen && act.fullscreen_active {
+            false
+        } else if cfg.trigger.smart_auto_hide && !act.has_any_live_activity() {
+            now.saturating_duration_since(self.last_awake_at).as_secs_f32()
+                < cfg.trigger.auto_hide_delay_secs.max(0.5)
+        } else {
+            true
+        };
+
+        self.ios_visibility
+            .set_target(if want_visible { 1.0 } else { 0.0 }, now, scale);
         self.ios_expand
             .set_target(if expanded { 1.0 } else { 0.0 }, now, scale);
+
+        let want_pill_hover = !expanded && want_visible && act.hovering_pill && !act.has_osd;
+        self.pill_hover
+            .set_target(if want_pill_hover { 1.0 } else { 0.0 }, now, scale);
+
+        // When media is NOT active, primary recording/timer/shelf sits inside the main pill itself;
+        // when media IS active (or multiple live activities coexist), secondary splits into the metaball bubble!
+        let show_bubble = !expanded && want_visible && !act.has_osd && act.has_secondary;
+        self.bubble_sep
+            .set_target(if show_bubble { 1.0 } else { 0.0 }, now, scale);
+
+        let want_bub_expand = show_bubble && act.hovering_bubble;
+        self.bubble_expand
+            .set_target(if want_bub_expand { 1.0 } else { 0.0 }, now, scale);
 
         let (tw, th) = if expanded {
             let tab = if self.drag_over_active {
@@ -310,19 +375,30 @@ impl IslandState {
                 self.ios_tab
             };
             tab.expanded_size()
-        } else if has_media {
-            (296.0, 38.0)
+        } else if act.has_osd {
+            (274.0, 40.0)
+        } else if act.has_media {
+            // Smoothly stretches wider on hover to reveal inline ⏮ ⏯ ⏭ ⤢ Smart Buttons!
+            if want_pill_hover {
+                (356.0, 42.0)
+            } else {
+                (292.0, 38.0)
+            }
+        } else if act.recording || act.timer_active || act.shelf_non_empty {
+            if want_pill_hover {
+                (276.0, 40.0)
+            } else {
+                (218.0, 36.0)
+            }
+        } else if want_pill_hover {
+            // Idle pill expands slightly on hover to reveal Quick Launch smart buttons (Timer / Shot / Gear / Expand)
+            (256.0, 40.0)
         } else {
-            (184.0, 34.0)
+            (176.0, 34.0)
         };
 
         self.width.set_target(tw, now, scale);
         self.height.set_target(th, now, scale);
-
-        // Detach secondary metaball bubble when compact and a secondary activity (Shelf/Timer/Rec) exists
-        let show_bubble = !expanded && has_secondary_activity;
-        self.bubble_sep
-            .set_target(if show_bubble { 1.0 } else { 0.0 }, now, scale);
     }
 
     pub fn set_open(&mut self, open: bool, now: Instant, cfg: &Config) {
@@ -330,9 +406,13 @@ impl IslandState {
             return;
         }
         self.is_open = open;
+        self.last_awake_at = now;
         if cfg.mode.style == IslandMode::DynamicIsland {
             self.ios_expand
                 .set_target(if open { 1.0 } else { 0.0 }, now, cfg.appearance.anim_scale);
+            if open {
+                self.ios_visibility.set_target(1.0, now, cfg.appearance.anim_scale);
+            }
         } else {
             self.offset_scale
                 .set_target(if open { 0.0 } else { 1.0 }, now, cfg.appearance.anim_scale);
@@ -415,6 +495,7 @@ impl IslandState {
         if self.active_tab >= count {
             self.active_tab = count - 1;
         }
+        self.last_awake_at = now;
         if cfg.mode.style == IslandMode::Caelestia {
             let (w, h) = Self::total_size_for_tab(cfg, self.active_tab, self.settings_open);
             self.width.set_target(w, now, cfg.appearance.anim_scale);
@@ -426,6 +507,7 @@ impl IslandState {
             );
         } else {
             self.offset_scale.set_immediate(0.0);
+            self.ios_visibility.set_target(1.0, now, cfg.appearance.anim_scale);
             self.ios_expand.set_target(
                 if self.is_open { 1.0 } else { 0.0 },
                 now,
@@ -434,7 +516,7 @@ impl IslandState {
             let (w, h) = if self.is_open {
                 self.ios_tab.expanded_size()
             } else {
-                (184.0, 34.0)
+                (176.0, 34.0)
             };
             self.width.set_target(w, now, cfg.appearance.anim_scale);
             self.height.set_target(h, now, cfg.appearance.anim_scale);
@@ -456,7 +538,10 @@ impl IslandState {
         let mut changed = false;
         changed |= self.offset_scale.update(now, scale);
         changed |= self.ios_expand.update(now, scale);
+        changed |= self.ios_visibility.update(now, scale);
+        changed |= self.pill_hover.update(now, scale);
         changed |= self.bubble_sep.update(now, scale);
+        changed |= self.bubble_expand.update(now, scale);
         changed |= self.width.update(now, scale);
         changed |= self.height.update(now, scale);
         changed |= self.indicator_pos.update(now, scale);
@@ -476,7 +561,10 @@ impl IslandState {
     pub fn is_animating(&self) -> bool {
         self.offset_scale.is_animating()
             || self.ios_expand.is_animating()
+            || self.ios_visibility.is_animating()
+            || self.pill_hover.is_animating()
             || self.bubble_sep.is_animating()
+            || self.bubble_expand.is_animating()
             || self.width.is_animating()
             || self.height.is_animating()
             || self.indicator_pos.is_animating()
@@ -489,7 +577,7 @@ impl IslandState {
 
     pub fn is_visible(&self, cfg: &Config) -> bool {
         if cfg.mode.style == IslandMode::DynamicIsland {
-            true
+            self.ios_visibility.value() > 0.01
         } else {
             self.offset_scale.value() < 0.999
         }
@@ -497,48 +585,69 @@ impl IslandState {
 
     pub fn opacity(&self, cfg: &Config) -> f32 {
         if cfg.mode.style == IslandMode::DynamicIsland {
-            1.0
+            self.ios_visibility.value().clamp(0.0, 1.0)
         } else {
             (1.0 - self.offset_scale.value()).clamp(0.0, 1.0)
         }
     }
 
     pub fn island_rect(&self, surface_w: f32, cfg: &Config) -> Rect {
-        let w = self.width.value();
-        let h = self.height.value();
-        let x = (surface_w - w) * 0.5;
-        let y = if cfg.mode.style == IslandMode::DynamicIsland {
-            cfg.appearance.ios_top_offset.clamp(0.0, 48.0)
+        let base_w = self.width.value().max(1.0);
+        let base_h = self.height.value().max(1.0);
+        if cfg.mode.style == IslandMode::DynamicIsland {
+            let vis = self.ios_visibility.value().clamp(0.0, 1.0);
+            // Smooth wave shrink & upward glide when smart-hiding
+            let w = base_w * (0.68 + 0.32 * vis);
+            let h = base_h * (0.55 + 0.45 * vis);
+            let x = (surface_w - w) * 0.5;
+            let rest_y = cfg.appearance.ios_top_offset.clamp(0.0, 48.0);
+            let hidden_y = -h - 8.0;
+            let y = hidden_y + (rest_y - hidden_y) * vis;
+            Rect { x, y, w, h }
         } else {
-            cfg.appearance.border_thickness + (-h - 5.0) * self.offset_scale.value()
-        };
-        Rect { x, y, w, h }
+            let x = (surface_w - base_w) * 0.5;
+            let y = cfg.appearance.border_thickness + (-base_h - 5.0) * self.offset_scale.value();
+            Rect {
+                x,
+                y,
+                w: base_w,
+                h: base_h,
+            }
+        }
     }
 
-    /// Detached circular metaball bubble geometry `(cx, cy, radius)` when in iOS Dynamic Island mode.
-    pub fn ios_bubble(&self, surface_w: f32, cfg: &Config) -> Option<(f32, f32, f32)> {
+    /// Detached Smart Action Capsule geometry `(cx, cy, hw, hh)` in iOS Dynamic Island mode.
+    /// Starts as a compact circular metaball (`hw == hh`) and smoothly stretches into an interactive
+    /// action capsule (`hw ~ 60px`) when hovered so you can click Stop / Pause directly!
+    pub fn ios_bubble_capsule(&self, surface_w: f32, cfg: &Config) -> Option<(f32, f32, f32, f32)> {
         if cfg.mode.style != IslandMode::DynamicIsland {
             return None;
         }
-        let sep = self.bubble_sep.value();
-        if sep <= 0.01 {
+        let vis = self.ios_visibility.value().clamp(0.0, 1.0);
+        let sep = self.bubble_sep.value().clamp(0.0, 1.2);
+        if sep <= 0.01 || vis <= 0.02 {
             return None;
         }
         let pill = self.island_rect(surface_w, cfg);
-        let r = (pill.h * 0.5).min(19.0) * sep.clamp(0.0, 1.0);
-        let cx = pill.x + pill.w + sep * (r + 12.0) - (1.0 - sep) * 8.0;
+        let b_exp = self.bubble_expand.value().clamp(0.0, 1.15);
+        let hh = (pill.h * 0.5).min(19.0) * sep.clamp(0.0, 1.0);
+        let hw = hh + b_exp.max(0.0) * 42.0; // 19 -> 61 (width 38px -> 122px action pill!)
+        let gap = 10.0 * sep.clamp(0.0, 1.0);
+        let cx = pill.x + pill.w + gap + hw - (1.0 - sep.clamp(0.0, 1.0)) * 12.0;
         let cy = pill.y + pill.h * 0.5;
-        Some((cx, cy, r))
+        Some((cx, cy, hw, hh))
     }
 
     pub fn panel_geometry(&self, surface_w: f32, cfg: &Config) -> PanelGeometry {
         let r = self.island_rect(surface_w, cfg);
-        let bubble_rect = self.ios_bubble(surface_w, cfg).map(|(cx, cy, rad)| Rect {
-            x: cx - rad,
-            y: cy - rad,
-            w: rad * 2.0,
-            h: rad * 2.0,
-        });
+        let bubble_rect = self
+            .ios_bubble_capsule(surface_w, cfg)
+            .map(|(cx, cy, hw, hh)| Rect {
+                x: cx - hw,
+                y: cy - hh,
+                w: hw * 2.0,
+                h: hh * 2.0,
+            });
         PanelGeometry {
             x: r.x,
             y: r.y,
@@ -563,7 +672,6 @@ impl IslandState {
         let top_margin = (margin - cfg.appearance.border_thickness).clamp(0.0, margin);
         let bar_x = island.x + margin;
         let bar_y = island.y + top_margin;
-        // Reserve 44px on the right for the Settings gear button!
         let bar_w = (island.w - margin * 2.0 - 44.0).max(1.0);
         let slot_w = bar_w / count as f32;
 
@@ -605,14 +713,27 @@ impl IslandState {
 
     pub fn input_region(&self, surface_w: f32, surface_h: f32, cfg: &Config) -> (i32, i32, i32, i32) {
         if cfg.mode.style == IslandMode::DynamicIsland {
+            // When smart-hidden, keep a sleek centered top-edge wake strip so hovering top-center glides it down!
+            if self.ios_visibility.value() <= 0.05 {
+                let wake_w = 240.0_f32.min(surface_w);
+                let x0 = ((surface_w - wake_w) * 0.5).max(0.0);
+                let wake_h = cfg.trigger.hover_strip_height.max(6) as f32;
+                return (
+                    x0.floor() as i32,
+                    0,
+                    wake_w.ceil().max(1.0) as i32,
+                    wake_h.ceil().max(1.0) as i32,
+                );
+            }
+
             let pill = self.island_rect(surface_w, cfg);
             let mut x0 = (pill.x - 10.0).max(0.0);
             let mut x1 = (pill.x + pill.w + 10.0).min(surface_w);
-            if let Some((bcx, _, br)) = self.ios_bubble(surface_w, cfg) {
-                x0 = x0.min((bcx - br - 8.0).max(0.0));
-                x1 = x1.max((bcx + br + 8.0).min(surface_w));
+            if let Some((bcx, _, bhw, _)) = self.ios_bubble_capsule(surface_w, cfg) {
+                x0 = x0.min((bcx - bhw - 10.0).max(0.0));
+                x1 = x1.max((bcx + bhw + 10.0).min(surface_w));
             }
-            let h = (pill.y + pill.h + 10.0).min(surface_h);
+            let h = (pill.y + pill.h + 12.0).clamp(8.0, surface_h);
             return (
                 x0.floor() as i32,
                 0,

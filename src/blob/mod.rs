@@ -317,14 +317,14 @@ pub fn eval_floating_pill_metaball_sdf(
     pill_hw: f32,
     pill_hh: f32,
     pill_r: f32,
-    bubble: Option<(f32, f32, f32)>, // (cx, cy, half_size)
+    bubble: Option<(f32, f32, f32, f32)>, // (cx, cy, half_w, half_h)
     bubble_r: f32,
     metaball_k: f32,
 ) -> f32 {
     let d_pill = sd_rounded_box(px, py, pill_cx, pill_cy, pill_hw, pill_hh, pill_r);
-    if let Some((bcx, bcy, br)) = bubble {
-        if br > 0.5 {
-            let d_bub = sd_rounded_box(px, py, bcx, bcy, br, br, bubble_r.min(br));
+    if let Some((bcx, bcy, bhw, bhh)) = bubble {
+        if bhw > 0.5 && bhh > 0.5 {
+            let d_bub = sd_rounded_box(px, py, bcx, bcy, bhw, bhh, bubble_r.min(bhw.min(bhh)));
             if metaball_k > 0.5 && d_pill < metaball_k && d_bub < metaball_k {
                 return smin_circular(d_pill, d_bub, metaball_k);
             }
