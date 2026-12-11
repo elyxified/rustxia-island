@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -102,6 +102,7 @@ struct MonitorSurface {
     prev_dirty_2: Option<(i32, i32, i32, i32)>,
     force_full_clear: u8,
     committed_hidden: bool,
+    unmapped_for_fullscreen: bool,
 
     island: IslandState,
     interaction: InteractionState,
@@ -175,6 +176,8 @@ pub struct AppState {
     started_at: Instant,
     surfaces: Vec<MonitorSurface>,
     last_active_output: Option<String>,
+    gaming_frozen: bool,
+    has_hypr_socket2: bool,
     should_quit: bool,
 }
 
@@ -249,6 +252,7 @@ impl AppState {
             prev_dirty_2: None,
             force_full_clear: 2,
             committed_hidden: false,
+            unmapped_for_fullscreen: false,
             island: IslandState::new(&self.config),
             interaction: InteractionState::default(),
             pool: None,
@@ -257,6 +261,9 @@ impl AppState {
     }
 
     fn schedule_redraw(&mut self, idx: usize, qh: &QueueHandle<Self>) {
+        if self.gaming_frozen {
+            return;
+        }
         let Some(mon) = self.surfaces.get_mut(idx) else {
             return;
         };
@@ -278,7 +285,99 @@ impl AppState {
         }
     }
 
+    /// Hard Gaming Freeze: stops ALL processing, kills Cava, unmaps every Wayland layer surface
+    /// (detaching null buffer per wlr-layer-shell spec), and drops SHM memory pools -> 0% CPU & 0% GPU!
+    fn enter_fullscreen_freeze(&mut self) {
+        if self.gaming_frozen {
+            return;
+        }
+        self.gaming_frozen = true;
+        self.cava.set_active(false);
+        self.sys.active_osd = None;
+
+        for mon in &mut self.surfaces {
+            mon.island.is_open = false;
+            mon.island.ripples.clear();
+            mon.interaction.hovering_ios_pill = false;
+            mon.interaction.hovering_ios_bubble = false;
+            mon.interaction.hovering_wake_strip = false;
+            mon.interaction.ios_leave_grace_at = None;
+            mon.frame_pending = false;
+            mon.needs_redraw = false;
+
+            let wl_surf = mon.layer.wl_surface();
+            if let Ok(region) = Region::new(&self.compositor_state) {
+                wl_surf.set_input_region(Some(region.wl_region()));
+            }
+            wl_surf.attach(None, 0, 0);
+            wl_surf.commit();
+
+            mon.configured = false;
+            mon.unmapped_for_fullscreen = true;
+            mon.committed_hidden = true;
+            mon.last_input_region = Some((0, 0, 0, 0));
+            mon.prev_dirty_1 = None;
+            mon.prev_dirty_2 = None;
+            mon.force_full_clear = 2;
+            mon.pool = None; // Return SHM buffer RAM while gaming
+        }
+        info!("Fullscreen detected -> entered 0% CPU/GPU gaming freeze (surfaces unmapped)");
+    }
+
+    /// Seamlessly wakes from Gaming Freeze by re-mapping unmapped layer surfaces per wlr-layer-shell spec.
+    fn exit_fullscreen_freeze(&mut self, qh: &QueueHandle<Self>) {
+        if !self.gaming_frozen {
+            return;
+        }
+        self.gaming_frozen = false;
+        let now = Instant::now();
+        let anchor = if self.config.appearance.border_thickness > 0.5 {
+            Anchor::TOP | Anchor::LEFT | Anchor::RIGHT
+        } else {
+            Anchor::TOP
+        };
+        let (w, h) = self.desired_surface_size();
+
+        let mut to_redraw = Vec::new();
+        for idx in 0..self.surfaces.len() {
+            let mon = &mut self.surfaces[idx];
+            mon.island.last_awake_at = now;
+            mon.committed_hidden = false;
+            mon.force_full_clear = 2;
+            mon.last_input_region = None;
+
+            if mon.unmapped_for_fullscreen {
+                mon.unmapped_for_fullscreen = false;
+                mon.layer.set_anchor(anchor);
+                mon.layer.set_size(w, h);
+                mon.layer.set_exclusive_zone(-1);
+                mon.layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                // Bare commit without buffer requests compositor `configure` event to re-map cleanly
+                mon.layer.commit();
+            } else {
+                to_redraw.push(idx);
+            }
+        }
+        for idx in to_redraw {
+            self.schedule_redraw(idx, qh);
+        }
+        info!("Exited fullscreen -> woke rustxia-island seamlessly");
+    }
+
+    fn apply_fullscreen_state(&mut self, is_fs: bool, qh: &QueueHandle<Self>) {
+        self.sys.dash.fullscreen_active = is_fs;
+        if is_fs && self.config.trigger.hide_in_fullscreen {
+            self.enter_fullscreen_freeze();
+        } else if self.gaming_frozen {
+            self.exit_fullscreen_freeze(qh);
+        }
+    }
+
+
     fn render_monitor(&mut self, idx: usize, qh: &QueueHandle<Self>) {
+        if self.gaming_frozen {
+            return;
+        }
         let now = Instant::now();
         let theme_anim = self.theme.update(now);
 
@@ -299,7 +398,8 @@ impl AppState {
             .copied()
             .unwrap_or(TabId::Dash);
 
-        let need_cava = if is_ios {
+        let low_prof = self.config.appearance.low_profile;
+        let need_cava = !low_prof && if is_ios {
             mon.island.is_open && mon.island.ios_tab == IosTab::Media && self.sys.dash.media_playing
         } else {
             visible && !mon.island.settings_open && active_tab == TabId::Media
@@ -310,8 +410,8 @@ impl AppState {
         // - In iOS mode: skip heavy `/proc` + `df` completely, throttle to 1200ms while hidden!
         if visible || is_ios {
             if is_ios {
-                let interval = if visible { 700 } else { 1250 };
-                let _ = self.sys.poll_dash_if_due(false, interval);
+                let interval = if low_prof { 2200 } else if visible { 700 } else { 1250 };
+                let _ = self.sys.poll_dash_if_due(false, interval, low_prof);
                 self.assets.update_art_url(&self.sys.dash.media_art_url);
                 let want_lyrics = self.sys.dash.media_title != "Nothing Playing";
                 if want_lyrics {
@@ -332,7 +432,7 @@ impl AppState {
                 match active_tab {
                     TabId::Dash | TabId::Media | TabId::Performance => {
                         let need_hw = matches!(active_tab, TabId::Dash | TabId::Performance);
-                        if self.sys.poll_dash_if_due(need_hw, 950) {
+                        if self.sys.poll_dash_if_due(need_hw, if low_prof { 2000 } else { 950 }, low_prof) {
                             mon.island.cpu_anim.set_target(
                                 self.sys.dash.cpu_pct,
                                 now,
@@ -407,6 +507,12 @@ impl AppState {
             mon.island.sync_ios_targets(&self.config, act, now);
         }
 
+        let _ = mon;
+        if self.config.trigger.hide_in_fullscreen && self.sys.dash.fullscreen_active {
+            self.enter_fullscreen_freeze();
+            return;
+        }
+        let mon = &mut self.surfaces[idx];
         mon.island.update(now, &self.config);
         mon.update_input_region(&self.compositor_state, &self.config);
 
@@ -495,17 +601,19 @@ impl AppState {
             wl_surf.damage_buffer(dx0, dy0, dw, dh);
         }
 
-        let lyrics_active_60fps = (is_ios
-            && now_visible
-            && ((mon.island.is_open && mon.island.ios_tab == IosTab::Media)
-                || (!mon.island.is_open && mon.island.ios_lyrics_mode))
-            && self.sys.dash.media_playing)
-            || (!is_ios
+        let lyrics_active_60fps = !low_prof
+            && ((is_ios
                 && now_visible
-                && !mon.island.settings_open
-                && active_tab == TabId::Media
-                && (self.cava.is_active() || self.sys.dash.media_playing));
-        let compact_eq_anim = is_ios
+                && ((mon.island.is_open && mon.island.ios_tab == IosTab::Media)
+                    || (!mon.island.is_open && mon.island.ios_lyrics_mode))
+                && self.sys.dash.media_playing)
+                || (!is_ios
+                    && now_visible
+                    && !mon.island.settings_open
+                    && active_tab == TabId::Media
+                    && (self.cava.is_active() || self.sys.dash.media_playing)));
+        let compact_eq_anim = !low_prof
+            && is_ios
             && now_visible
             && !mon.island.is_open
             && (self.sys.dash.media_playing || self.sys.utils.recording);
@@ -682,6 +790,39 @@ impl AppState {
             InteractiveId::ToggleHideInFullscreen => {
                 self.config.trigger.hide_in_fullscreen = !self.config.trigger.hide_in_fullscreen;
                 self.save_config_silent();
+                if !self.config.trigger.hide_in_fullscreen && self.gaming_frozen {
+                    self.exit_fullscreen_freeze(qh);
+                } else {
+                    self.schedule_all_redraws(qh);
+                }
+            }
+            InteractiveId::ToggleLowProfile => {
+                self.config.appearance.low_profile = !self.config.appearance.low_profile;
+                if self.config.appearance.low_profile {
+                    self.cava.set_active(false);
+                    for s in &mut self.surfaces {
+                        s.island.ripples.clear();
+                    }
+                }
+                self.save_config_silent();
+                self.schedule_all_redraws(qh);
+            }
+            InteractiveId::CycleLyricsProvider => {
+                let cur = LyricsProviderId::from_str_loose(&self.config.media.lyrics_provider);
+                let next = cur.next();
+                self.config.media.lyrics_provider = next.config_key().to_string();
+                self.save_config_silent();
+                self.lyrics.set_preferred_provider(next);
+                self.lyrics.set_track(
+                    &self.sys.dash.media_artist,
+                    &self.sys.dash.media_title,
+                    &self.sys.dash.media_album,
+                    self.sys.dash.media_len_sec,
+                );
+                for s in &mut self.surfaces {
+                    s.island.lyrics_scroll_initialized = false;
+                    s.island.lyrics_wrap_cache = None;
+                }
                 self.schedule_all_redraws(qh);
             }
             InteractiveId::ToggleIgnoreBrowsers => {
@@ -1059,6 +1200,23 @@ impl AppState {
                     message: format!("opacity: {}%", (self.config.appearance.opacity * 100.0).round() as u8),
                 }
             }
+            IpcCommand::LowProfile { mode } => {
+                let next = match mode.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => !self.config.appearance.low_profile,
+                };
+                self.config.appearance.low_profile = next;
+                if next {
+                    self.cava.set_active(false);
+                }
+                self.save_config_silent();
+                self.schedule_all_redraws(qh);
+                IpcResponse {
+                    ok: true,
+                    message: format!("low_profile: {}", if next { "on (0% GPU eco)" } else { "off" }),
+                }
+            }
             IpcCommand::TopOffset { pixels } => {
                 self.config.appearance.ios_top_offset = (pixels as f32).clamp(0.0, 48.0);
                 self.save_config_silent();
@@ -1287,6 +1445,7 @@ pub fn run_daemon() -> Result<()> {
     let dnd_manager: Option<wl_data_device_manager::WlDataDeviceManager> =
         globals.bind(&qh, 1..=3, ()).ok();
     let (drop_tx, drop_rx) = channel::channel::<DndDropMsg>();
+    let (fs_rx_opt, has_hypr_socket2) = spawn_hyprland_fullscreen_watcher();
 
     let mut sys = SystemBackend::new();
     sys.set_media_prefs(config.media.preferred_player.clone(), config.media.ignore_browsers);
@@ -1326,6 +1485,8 @@ pub fn run_daemon() -> Result<()> {
         started_at: Instant::now(),
         surfaces: Vec::new(),
         last_active_output: None,
+        gaming_frozen: false,
+        has_hypr_socket2,
         should_quit: false,
     };
 
@@ -1380,11 +1541,46 @@ pub fn run_daemon() -> Result<()> {
         })
         .map_err(|e| anyhow::anyhow!("Failed to register D&D drop channel: {:?}", e))?;
 
-    // 2 Hz Heartbeat Timer (theme watch, Pomodoro countdown, smart auto-hide / wake, & OSD check)
+    // Hyprland Native Event Socket Watcher (0.00% CPU while blocked on read; instant Gaming Freeze / Wake!)
+    if let Some(fs_rx) = fs_rx_opt {
+        let qh_fs = qh.clone();
+        loop_handle
+            .insert_source(fs_rx, move |event, _, state| {
+                if let channel::Event::Msg(is_fs) = event {
+                    state.apply_fullscreen_state(is_fs, &qh_fs);
+                }
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to register fullscreen watcher: {:?}", e))?;
+    }
+
+    // Adaptive Heartbeat Timer:
+    // - Gaming Fullscreen Freeze: 0% CPU (sleeps 60s on Hyprland event-driven, or 3s check on Niri/KDE)
+    // - Low-Profile Lyrics Active: ~4 FPS (250ms) crisp text ticks with zero 60 FPS GPU compositor churn
+    // - Normal Active: 500ms gentle check
     let qh_timer = qh.clone();
     loop_handle
         .insert_source(Timer::from_duration(Duration::from_millis(500)), move |_, _, state| {
+            // === COMPLETE FULLSCREEN GAMING FREEZE: STOP ALL PROCESSING ===
+            if state.gaming_frozen {
+                if !state.config.trigger.hide_in_fullscreen {
+                    state.exit_fullscreen_freeze(&qh_timer);
+                    return TimeoutAction::ToDuration(Duration::from_millis(500));
+                }
+                if state.has_hypr_socket2 {
+                    // Hyprland `.socket2.sock` wakes us immediately on fullscreen>>0 -> sleep deeply!
+                    return TimeoutAction::ToDuration(Duration::from_secs(60));
+                }
+                // Non-Hyprland fallback (Niri / KDE): single lightweight check every 3s
+                let still_fs = crate::system::query_fullscreen_active();
+                if !still_fs {
+                    state.exit_fullscreen_freeze(&qh_timer);
+                    return TimeoutAction::ToDuration(Duration::from_millis(500));
+                }
+                return TimeoutAction::ToDuration(Duration::from_secs(3));
+            }
+
             let now = Instant::now();
+            let low_prof = state.config.appearance.low_profile;
             let theme_changed = state
                 .theme
                 .check_file_changed(&state.config.resolved_palette_path(), now);
@@ -1395,24 +1591,51 @@ pub fn run_daemon() -> Result<()> {
             let any_visible = state.surfaces.iter().any(|s| s.island.is_visible(&state.config));
             let any_manual_hidden = state.surfaces.iter().all(|s| s.island.manual_hidden);
             let ios_poll_changed = if is_ios && !any_manual_hidden {
-                let interval = if any_visible { 700 } else { 1250 };
-                state.sys.poll_dash_if_due(false, interval)
+                let interval = if low_prof { 2200 } else if any_visible { 700 } else { 1250 };
+                state.sys.poll_dash_if_due(false, interval, low_prof)
             } else {
                 false
             };
 
-            let any_cava_needed = state.surfaces.iter().any(|s| {
-                if is_ios {
-                    s.island.is_open && s.island.ios_tab == IosTab::Media && state.sys.dash.media_playing
+            if state.config.trigger.hide_in_fullscreen && state.sys.dash.fullscreen_active {
+                state.enter_fullscreen_freeze();
+                return TimeoutAction::ToDuration(if state.has_hypr_socket2 {
+                    Duration::from_secs(60)
                 } else {
-                    s.island.is_visible(&state.config)
-                        && !s.island.settings_open
-                        && state.config.tabs.order.get(s.island.active_tab).copied() == Some(TabId::Media)
-                }
-            });
+                    Duration::from_secs(3)
+                });
+            }
+
+            let any_cava_needed = !low_prof
+                && state.surfaces.iter().any(|s| {
+                    if is_ios {
+                        s.island.is_open
+                            && s.island.ios_tab == IosTab::Media
+                            && state.sys.dash.media_playing
+                    } else {
+                        s.island.is_visible(&state.config)
+                            && !s.island.settings_open
+                            && state.config.tabs.order.get(s.island.active_tab).copied()
+                                == Some(TabId::Media)
+                    }
+                });
             if !any_cava_needed {
                 state.cava.set_active(false);
             }
+
+            // Detect if Low-Profile mode is actively showing lyrics (pace cleanly at ~4 FPS!)
+            let low_prof_lyrics_visible = low_prof
+                && state.sys.dash.media_playing
+                && state.surfaces.iter().any(|s| {
+                    s.island.is_visible(&state.config)
+                        && ((is_ios
+                            && ((s.island.is_open && s.island.ios_tab == IosTab::Media)
+                                || (!s.island.is_open && s.island.ios_lyrics_mode)))
+                            || (!is_ios
+                                && !s.island.settings_open
+                                && state.config.tabs.order.get(s.island.active_tab).copied()
+                                    == Some(TabId::Media)))
+                });
 
             for idx in 0..state.surfaces.len() {
                 let s = &state.surfaces[idx];
@@ -1424,23 +1647,32 @@ pub fn run_daemon() -> Result<()> {
                         || ios_poll_changed
                         || timer_ticked
                         || theme_changed
-                        || state.sys.dash.media_playing
+                        || (!low_prof && state.sys.dash.media_playing)
                         || state.sys.utils.recording
                         || state.sys.active_osd_live().is_some());
-                if need_wake_check
+                if low_prof_lyrics_visible
+                    || need_wake_check
                     || theme_changed
                     || timer_ticked
-                    || s.island.is_visible(&state.config)
+                    || (!low_prof && s.island.is_visible(&state.config))
                 {
                     state.schedule_redraw(idx, &qh_timer);
                 }
             }
-            TimeoutAction::ToDuration(Duration::from_millis(500))
+
+            let next_ms = if low_prof_lyrics_visible {
+                250
+            } else if low_prof {
+                1000
+            } else {
+                500
+            };
+            TimeoutAction::ToDuration(Duration::from_millis(next_ms))
         })
         .map_err(|e| anyhow::anyhow!("Failed to register 1Hz timer: {:?}", e))?;
 
     info!(
-        "rustxia-island v0.7.1 running (mode={}, opacity={}%)",
+        "rustxia-island v0.8.0 running (mode={}, opacity={}%)",
         app.config.mode.style.label(),
         (app.config.appearance.opacity * 100.0).round() as u8
     );
@@ -1453,6 +1685,71 @@ pub fn run_daemon() -> Result<()> {
     Ok(())
 }
 
+
+
+/// Connects to Hyprland's native `.socket2.sock` event stream on a sleeping thread (0.00% CPU).
+/// Immediately pushes `true` / `false` fullscreen transitions so Gaming Freeze needs ZERO polling!
+fn spawn_hyprland_fullscreen_watcher() -> (Option<channel::Channel<bool>>, bool) {
+    let Ok(his) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") else {
+        return (None, false);
+    };
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    let sock_path = PathBuf::from(runtime)
+        .join("hypr")
+        .join(&his)
+        .join(".socket2.sock");
+    if !sock_path.exists() {
+        return (None, false);
+    }
+
+    let (tx, rx) = channel::channel::<bool>();
+    let spawned = thread::Builder::new()
+        .name("rustxia-hypr-fs".into())
+        .spawn(move || {
+            let mut last_fs = crate::system::query_fullscreen_active();
+            if last_fs {
+                let _ = tx.send(true);
+            }
+            loop {
+                let Ok(stream) = UnixStream::connect(&sock_path) else {
+                    thread::sleep(Duration::from_secs(2));
+                    continue;
+                };
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line) {
+                    if n == 0 {
+                        break;
+                    }
+                    let interesting = line.starts_with("fullscreen>>")
+                        || line.starts_with("workspace>>")
+                        || line.starts_with("workspacev2>>")
+                        || line.starts_with("activewindow>>")
+                        || line.starts_with("activewindowv2>>")
+                        || line.starts_with("closewindow>>")
+                        || line.starts_with("focusedmon>>");
+                    if interesting {
+                        let now_fs = crate::system::query_fullscreen_active();
+                        if now_fs != last_fs {
+                            last_fs = now_fs;
+                            if tx.send(now_fs).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    line.clear();
+                }
+                thread::sleep(Duration::from_secs(1));
+            }
+        })
+        .is_ok();
+
+    if spawned {
+        (Some(rx), true)
+    } else {
+        (None, false)
+    }
+}
 
 fn union_rect(
     a: Option<(i32, i32, i32, i32)>,
@@ -1722,6 +2019,9 @@ impl CompositorHandler for AppState {
         surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
+        if self.gaming_frozen {
+            return;
+        }
         let id = surface.id().protocol_id();
         if let Some(idx) = self.surfaces.iter().position(|s| s.surface_id() == id) {
             self.surfaces[idx].frame_pending = false;
@@ -1813,6 +2113,9 @@ impl LayerShellHandler for AppState {
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
+        if self.gaming_frozen {
+            return;
+        }
         let id = layer.wl_surface().id().protocol_id();
         if let Some(idx) = self.surfaces.iter().position(|s| s.surface_id() == id) {
             let (def_w, def_h) = self.desired_surface_size();
@@ -1892,6 +2195,9 @@ impl PointerHandler for AppState {
         _pointer: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        if self.gaming_frozen {
+            return;
+        }
         let now = Instant::now();
 
         for event in events {
@@ -2008,8 +2314,8 @@ impl PointerHandler for AppState {
                         .copied();
 
                     if let Some(target) = hit {
-                        // Don't spawn a ghost ripple on tab/mode switches that immediately move/replace the button
-                        if !matches!(
+                        // Don't spawn ripples in Low-Profile mode or on tab/mode switches
+                        if !self.config.appearance.low_profile && !matches!(
                             target.id,
                             InteractiveId::Tab(_)
                                 | InteractiveId::IosSwitchTab(_)
@@ -2062,8 +2368,30 @@ impl PointerHandler for AppState {
                     }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_RIGHT => {
-                    // Right-click in iOS Dynamic Island mode opens (or collapses) the whole expanded island!
-                    if self.config.mode.style == IslandMode::DynamicIsland {
+                    // Right-clicking the Lyrics Provider button in Settings jumps directly back to Auto!
+                    let right_hit = self.surfaces[idx]
+                        .island
+                        .hit_targets
+                        .iter()
+                        .rev()
+                        .find(|t| t.rect.contains(x, y))
+                        .map(|t| t.id);
+                    if right_hit == Some(InteractiveId::CycleLyricsProvider) {
+                        self.config.media.lyrics_provider = "auto".into();
+                        self.save_config_silent();
+                        self.lyrics.set_preferred_provider(LyricsProviderId::Auto);
+                        self.lyrics.set_track(
+                            &self.sys.dash.media_artist,
+                            &self.sys.dash.media_title,
+                            &self.sys.dash.media_album,
+                            self.sys.dash.media_len_sec,
+                        );
+                        for s in &mut self.surfaces {
+                            s.island.lyrics_scroll_initialized = false;
+                            s.island.lyrics_wrap_cache = None;
+                        }
+                        dirty = true;
+                    } else if self.config.mode.style == IslandMode::DynamicIsland {
                         if self.surfaces[idx].island.is_open {
                             self.surfaces[idx].island.set_open(false, now, &self.config);
                         } else {

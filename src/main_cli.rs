@@ -42,6 +42,8 @@ enum Commands {
     Settings,
     /// Set shell transparency live (25..100, e.g. `rustxia-island opacity 63`)
     Opacity { percent: u8 },
+    /// Toggle Low-Profile 0% GPU eco mode (`on` | `off` | `toggle`)
+    LowProfile { mode: String },
     /// Set iOS Dynamic Island top-edge distance in pixels (0..48)
     TopOffset { pixels: u8 },
     /// Manage the session drag-and-drop File Shelf
@@ -121,6 +123,7 @@ pub fn run() -> Result<()> {
         Commands::Mode { style } => IpcCommand::Mode { style },
         Commands::Settings => IpcCommand::Settings,
         Commands::Opacity { percent } => IpcCommand::Opacity { percent },
+        Commands::LowProfile { mode } => IpcCommand::LowProfile { mode },
         Commands::TopOffset { pixels } => IpcCommand::TopOffset { pixels },
         Commands::Shelf { action } => match action {
             ShelfAction::Add { paths } => IpcCommand::ShelfAdd { paths },

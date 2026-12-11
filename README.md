@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://github.com/elyxified/rustxia-island/releases">
-    <img src="https://img.shields.io/badge/version-0.7.1-ff8fa3?style=for-the-badge" alt="Version 0.7.1" />
+    <img src="https://img.shields.io/badge/version-0.8.0-ff8fa3?style=for-the-badge" alt="Version 0.8.0" />
   </a>
   <img src="https://img.shields.io/badge/Rust-2021-dea584?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" />
   <img src="https://img.shields.io/badge/Wayland-Layer--Shell-ffbc00?style=for-the-badge&logo=wayland&logoColor=black" alt="Wayland Layer-Shell" />
@@ -178,6 +178,8 @@ Bind any subcommand in Hyprland, Niri, Sway, or KDE Shortcuts:
 | `rustxia-island mode <ios\|caelestia\|toggle>` | Switch live between iOS Dynamic Island and Caelestia Dashboard |
 | `rustxia-island settings` | Open the live in-island Settings panel |
 | `rustxia-island opacity <25..100>` | Set transparency live (e.g. `rustxia-island opacity 63`) |
+| `rustxia-island low-profile <on\|off\|toggle>` | Toggle Low-Profile 0% GPU eco mode |
+| `rustxia-island lyrics <provider\|auto\|clear-cache>` | Switch lyrics provider or wipe disk cache |
 | `rustxia-island top-offset <0..48>` | Set iOS top-edge gap in pixels |
 | `rustxia-island player list` | List detected MPRIS players and show active selection |
 | `rustxia-island player set <name\|auto\|next>` | Lock to a player (e.g. `spotify`, `rustwave`) or cycle |

@@ -31,6 +31,8 @@ anim_scale = 1.0
 opacity = 0.63
 # Scale inner cards to match glass translucency
 translucent_cards = true
+# Low-Profile / Eco mode: disables continuous 60 FPS animations, Cava, and glow bloom for ~0% GPU compositor load
+low_profile = false
 # Distance in pixels from the top screen edge in iOS Dynamic Island mode (0..48)
 ios_top_offset = 8.0
 twelve_hour_clock = false

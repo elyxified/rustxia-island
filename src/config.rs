@@ -155,6 +155,8 @@ pub struct AppearanceConfig {
     pub anim_scale: f32,
     pub opacity: f32,
     pub translucent_cards: bool,
+    /// Low-Profile / Eco mode: disables 60 FPS animations, Cava, and glow bloom for ~0% GPU load
+    pub low_profile: bool,
     /// Distance in logical pixels from the top screen edge in iOS Dynamic Island mode (0..=48)
     pub ios_top_offset: f32,
     pub twelve_hour_clock: bool,
@@ -170,6 +172,7 @@ impl Default for AppearanceConfig {
             anim_scale: 1.0,
             opacity: 0.63,
             translucent_cards: true,
+            low_profile: false,
             ios_top_offset: 8.0,
             twelve_hour_clock: false,
             show_clock_seconds: false,

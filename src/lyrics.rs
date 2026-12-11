@@ -90,6 +90,51 @@ impl LyricsProviderId {
             Self::Genius => "Genius",
         }
     }
+
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::BetterLyrics,
+        Self::Kugou,
+        Self::LyricsPlus,
+        Self::AppleMusic,
+        Self::SyllableSync,
+        Self::Lrclib,
+        Self::QqKaraoke,
+        Self::Musixmatch,
+        Self::LrcRed,
+        Self::Unison,
+        Self::LastWave,
+        Self::YoutubeMusic,
+        Self::YoutubeCaptions,
+        Self::Megalobiz,
+        Self::Genius,
+    ];
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&p| p == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn config_key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::LastWave => "lastwave",
+            Self::LrcRed => "lrc_red",
+            Self::AppleMusic => "apple_music",
+            Self::BetterLyrics => "better_lyrics",
+            Self::QqKaraoke => "qq_karaoke",
+            Self::Kugou => "kugou",
+            Self::SyllableSync => "syllable_sync",
+            Self::Musixmatch => "musixmatch",
+            Self::Lrclib => "lrclib",
+            Self::LyricsPlus => "lyrics_plus",
+            Self::Unison => "unison",
+            Self::YoutubeCaptions => "youtube_captions",
+            Self::YoutubeMusic => "youtube_music",
+            Self::Megalobiz => "megalobiz",
+            Self::Genius => "genius",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -75,7 +75,7 @@ impl IosTab {
             Self::Media => (680.0, 304.0),
             Self::Shelf => (560.0, 296.0),
             Self::Tools => (580.0, 308.0),
-            Self::Settings => (580.0, 364.0),
+            Self::Settings => (600.0, 396.0),
         }
     }
 }
@@ -199,6 +199,8 @@ pub enum InteractiveId {
     ToggleClockSeconds,
     SyncNoctaliaNow,
     CycleMprisSource,
+    CycleLyricsProvider,
+    ToggleLowProfile,
     ToggleIgnoreBrowsers,
     // Dashboard & Media
     CalPrevMonth,
@@ -346,7 +348,7 @@ impl IslandState {
 
     pub fn total_size_for_tab(cfg: &Config, tab_index: usize, settings_open: bool) -> (f32, f32) {
         let (cw, ch) = if settings_open {
-            (680.0, 368.0)
+            (680.0, 400.0)
         } else {
             let tab = cfg
                 .tabs

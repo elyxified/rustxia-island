@@ -23,6 +23,7 @@ pub enum IpcCommand {
     Mode { style: String },
     Settings,
     Opacity { percent: u8 },
+    LowProfile { mode: String },
     TopOffset { pixels: u8 },
     ShelfAdd { paths: Vec<String> },
     ShelfClear,

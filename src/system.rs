@@ -376,7 +376,7 @@ impl SystemBackend {
 
     /// Non-blocking telemetry poll: syncs latest background snapshot without stalling 60 FPS frames.
     /// When `need_hw_stats` is false (iOS pill mode), skips `/proc` & `df` completely to minimize CPU!
-    pub fn poll_dash_if_due(&mut self, need_hw_stats: bool, interval_ms: u64) -> bool {
+    pub fn poll_dash_if_due(&mut self, need_hw_stats: bool, interval_ms: u64, low_profile: bool) -> bool {
         let mut updated = false;
         if let Ok(mut bg) = self.bg_dash.lock() {
             if let Some(snap) = bg.take() {
@@ -516,8 +516,11 @@ impl SystemBackend {
                         tmp.storage_total_gib = prev_storage.2;
                     }
                     poll_mpris(&mut tmp, &pref, ign_br);
-                    let vol = read_volume_quick();
-                    let bri = read_brightness_quick();
+                    let (vol, bri) = if low_profile {
+                        (None, None)
+                    } else {
+                        (read_volume_quick(), read_brightness_quick())
+                    };
                     let is_fs = query_fullscreen_active();
                     if let Ok(mut g) = slot.lock() {
                         *g = Some(tmp);
@@ -1861,18 +1864,19 @@ fn read_brightness_quick() -> Option<f32> {
     None
 }
 
-/// Checks if the focused window is fullscreen on Hyprland or Niri (runs off the UI thread).
-fn query_fullscreen_active() -> bool {
+/// Checks if the focused window is true-fullscreen on Hyprland or Niri (runs off the UI thread).
+pub fn query_fullscreen_active() -> bool {
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         if let Ok(out) = Command::new("hyprctl").args(["activewindow", "-j"]).output() {
             if out.status.success() {
                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
                     if let Some(fs) = val.get("fullscreen") {
-                        if fs.as_bool() == Some(true) || fs.as_i64().unwrap_or(0) > 0 {
+                        // Hyprland 0.42+: 0 = none, 1 = maximize (keeps bars), 2 = fullscreen, 3 = both
+                        if fs.as_bool() == Some(true) || fs.as_i64().unwrap_or(0) >= 2 {
                             return true;
                         }
                     }
-                    if val.get("fullscreenClient").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
+                    if val.get("fullscreenClient").and_then(|v| v.as_i64()).unwrap_or(0) >= 2 {
                         return true;
                     }
                 }

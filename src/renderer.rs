@@ -27,7 +27,7 @@ use crate::island::{CachedWrappedRow, CachedWrappedRun, HitTarget, InteractiveId
 use crate::shelf::FileShelf;
 use crate::timer::FocusTimer;
 use crate::cava::{CavaEngine, CAVA_BARS};
-use crate::lyrics::{split_syllable_chars, LyricLine, LyricsProvider, LyricsStatus};
+use crate::lyrics::{split_syllable_chars, LyricLine, LyricsProvider, LyricsProviderId, LyricsStatus};
 use crate::media_assets::{BakedMaskKind, BakedSprite, MediaAssets, RgbaImage};
 use crate::shapes::{draw_m3_shape, M3ShapeKind};
 use crate::system::{format_mmss, format_throughput, OsdKind, SystemBackend, NET_HISTORY_LEN};
@@ -2567,8 +2567,9 @@ fn draw_media_tab(
     let content = island.content_rect(logical_w, cfg);
     let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
 
-    // 1. Subtle drifting `BackgroundShapes.qml` behind the Media tab
-    let drift_t = if sys.dash.media_playing { elapsed_sec } else { 0.0 };
+    // 1. Subtle drifting `BackgroundShapes.qml` behind the Media tab (skipped in Low-Profile mode)
+    let drift_t = if sys.dash.media_playing && !cfg.appearance.low_profile { elapsed_sec } else { 0.0 };
+    if !cfg.appearance.low_profile {
     let bg_shapes = [
         (0.08, 0.22, 74.0, M3ShapeKind::Cookie7Sided, palette.primary_container, 0.16, 4.5, 2.2),
         (0.30, 0.80, 92.0, M3ShapeKind::Sunny, palette.secondary_container, 0.13, -3.2, -2.0),
@@ -2581,6 +2582,7 @@ fn draw_media_tab(
         let sy = content.y + ((fy * content.h + vy * drift_t).rem_euclid(content.h));
         draw_m3_shape(canvas, kind, sx, sy, sz, col, opacity * alpha);
     }
+    }
 
     // 2. Left Section: `CoverVisualiser.qml` (48 radial Cava bars + Cookie9Sided CoverArt)
     let vis_w = 278.0_f32;
@@ -2590,6 +2592,7 @@ fn draw_media_tab(
     let cover_r = cover_size * 0.5;
     let max_mag = ((vis_w - cover_size) * 0.5 - 12.0).max(24.0);
 
+    if !cfg.appearance.low_profile {
     let bars = cava.sample_bars();
     let bar_stroke = 4.2_f32;
     let bar_gap = 6.0_f32;
@@ -2619,6 +2622,7 @@ fn draw_media_tab(
             bar_col,
             opacity * (0.55 + 0.45 * v),
         );
+    }
     }
 
     let phys_sz = (cover_size * canvas.scale as f32).round().max(16.0) as u32;
@@ -2798,7 +2802,7 @@ fn draw_media_tab(
         opacity,
     );
 
-    let wave_amp = if sys.dash.media_playing { 3.2 } else { 0.0 };
+    let wave_amp = if sys.dash.media_playing && !cfg.appearance.low_profile { 3.2 } else { 0.0 };
     let wave_phase = if sys.dash.media_playing {
         elapsed_sec * 4.5
     } else {
@@ -2979,6 +2983,7 @@ fn draw_media_tab(
         progress,
         opacity,
         elapsed_sec,
+        cfg.appearance.low_profile,
     );
 }
 
@@ -3100,6 +3105,7 @@ fn draw_glowing_lyrics_stage(
     progress: f32,
     opacity: f32,
     elapsed_sec: f32,
+    low_profile: bool,
 ) {
     let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
 
@@ -3205,7 +3211,8 @@ fn draw_glowing_lyrics_stage(
             let clip_top = r.y + 6.0;
             let clip_bot = r.y + r.h - 24.0;
             let fade_band = 44.0_f32;
-            let (lit_core, glow_tint, glow_mult) = lyric_glow_colors(palette);
+            let (lit_core, glow_tint, raw_glow_mult) = lyric_glow_colors(palette);
+            let glow_mult = if low_profile { 0.0 } else { raw_glow_mult };
             let white = Rgba::new(1.0, 1.0, 1.0, 1.0);
             let scroll_y = island.lyrics_scroll_y;
 
@@ -5130,9 +5137,16 @@ fn draw_ios_compact_pill(
 
             let eq_a = opacity * (1.0 - hover_t / 0.35).clamp(0.0, 1.0);
             let eq_x0 = pill.x + pill.w - 12.0 - eq_w;
+            const STATIC_EQ: [f32; 5] = [0.35, 0.78, 0.55, 0.88, 0.42];
             for b in 0..5 {
-                let phase = elapsed_sec * 6.5 + b as f32 * 1.15;
-                let amp = if sys.dash.media_playing { 0.28 + 0.72 * (phase.sin() * 0.5 + 0.5) } else { 0.22 };
+                let amp = if !sys.dash.media_playing {
+                    0.22
+                } else if cfg.appearance.low_profile {
+                    STATIC_EQ[b]
+                } else {
+                    let phase = elapsed_sec * 6.5 + b as f32 * 1.15;
+                    0.28 + 0.72 * (phase.sin() * 0.5 + 0.5)
+                };
                 let bh = (pill.h * 0.48 * amp).max(4.0);
                 let bx = eq_x0 + b as f32 * 6.5;
                 let col = palette.primary.lerp(palette.tertiary, b as f32 * 0.18);
@@ -5313,7 +5327,8 @@ fn draw_ios_one_line_lyrics_pill(
     let progress = sys.dash.live_media_progress();
     let sz = 14.5_f32;
     let base_y = cy + sz * 0.34;
-    let (lit_core, glow_tint, glow_mult) = lyric_glow_colors(palette);
+    let (lit_core, glow_tint, raw_glow_mult) = lyric_glow_colors(palette);
+    let glow_mult = if cfg.appearance.low_profile { 0.0 } else { raw_glow_mult };
     let white = Rgba::new(1.0, 1.0, 1.0, 1.0);
 
     match snap.status {
@@ -5742,10 +5757,12 @@ fn draw_ios_media_and_lyrics(
     let step = meta_w / bar_count as f32;
     for i in 0..bar_count {
         let sample = bars[(i * CAVA_BARS) / bar_count];
-        let v = if sys.dash.media_playing {
-            sample.max(0.14 + 0.12 * ((elapsed_sec * 5.0 + i as f32 * 0.6).sin() * 0.5 + 0.5))
-        } else {
+        let v = if !sys.dash.media_playing {
             0.12
+        } else if _cfg.appearance.low_profile {
+            0.22 + 0.30 * (((i as f32) * 1.1).sin() * 0.5 + 0.5)
+        } else {
+            sample.max(0.14 + 0.12 * ((elapsed_sec * 5.0 + i as f32 * 0.6).sin() * 0.5 + 0.5))
         };
         let bh = (18.0 * v).clamp(3.0, 18.0);
         let col = palette.primary.lerp(palette.tertiary, i as f32 / bar_count as f32);
@@ -5782,7 +5799,7 @@ fn draw_ios_media_and_lyrics(
         seek_y,
         (knob_x - slider_x).max(0.0),
         3.2,
-        if sys.dash.media_playing { 2.6 } else { 0.0 },
+        if sys.dash.media_playing && !_cfg.appearance.low_profile { 2.6 } else { 0.0 },
         18.0,
         elapsed_sec * 4.5,
         palette.primary,
@@ -5838,6 +5855,7 @@ fn draw_ios_media_and_lyrics(
         progress,
         opacity,
         elapsed_sec,
+        _cfg.appearance.low_profile,
     );
 }
 
@@ -6505,21 +6523,22 @@ fn draw_settings_panel(
     let r_ix = right_card.x + pad;
     let r_iw = right_card.w - pad * 2.0;
     let rows = [
-        (InteractiveId::ToggleTranslucentCards, "Frosted Glass Cards", cfg.appearance.translucent_cards),
+        (InteractiveId::ToggleLowProfile, "Low-Profile (0% GPU)", cfg.appearance.low_profile),
+        (InteractiveId::ToggleHideInFullscreen, "Gaming Freeze (FS)", cfg.trigger.hide_in_fullscreen),
         (InteractiveId::ToggleSmartAutoHide, "Smart Auto-Hide", cfg.trigger.smart_auto_hide),
-        (InteractiveId::ToggleHideInFullscreen, "Hide in Fullscreen", cfg.trigger.hide_in_fullscreen),
+        (InteractiveId::ToggleTranslucentCards, "Frosted Glass Cards", cfg.appearance.translucent_cards),
         (InteractiveId::ToggleIgnoreBrowsers, "Ignore Browser (YT)", cfg.media.ignore_browsers),
     ];
 
     let mut ry = right_card.y + 10.0;
     for (id, label, checked) in rows {
-        let row_r = Rect { x: r_ix, y: ry, w: r_iw, h: 32.0 };
+        let row_r = Rect { x: r_ix, y: ry, w: r_iw, h: 28.0 };
         register_hit(island, id, row_r, rounding::MEDIUM);
         draw_state_layer_hover(canvas, island, id, row_r, rounding::MEDIUM, palette.on_surface, opacity);
-        fonts.draw_text(canvas, label, row_r.x + 4.0, row_r.y, row_r.w - 52.0, row_r.h, font_size::SMALLER, false, palette.on_surface, opacity, 0.0);
+        fonts.draw_text(canvas, label, row_r.x + 4.0, row_r.y, row_r.w - 48.0, row_r.h, font_size::SMALLER, false, palette.on_surface, opacity, 0.0);
 
-        let sw_w = 40.0;
-        let sw_h = 22.0;
+        let sw_w = 38.0;
+        let sw_h = 20.0;
         let sw_x = row_r.x + row_r.w - sw_w - 2.0;
         let sw_y = row_r.y + (row_r.h - sw_h) * 0.5;
         draw_sdf_rect(
@@ -6534,34 +6553,48 @@ fn draw_settings_panel(
             if checked { 0.0 } else { 1.2 },
             opacity,
         );
-        let t_r = if checked { 7.5 } else { 6.0 };
-        let t_cx = if checked { sw_x + sw_w - 11.0 } else { sw_x + 11.0 };
+        let t_r = if checked { 7.0 } else { 5.5 };
+        let t_cx = if checked { sw_x + sw_w - 10.0 } else { sw_x + 10.0 };
         draw_sdf_rect(canvas, t_cx - t_r, sw_y + sw_h * 0.5 - t_r, t_r * 2.0, t_r * 2.0, [t_r; 4], if checked { palette.on_primary } else { palette.outline }, transparent, 0.0, opacity);
-        ry += 34.0;
+        ry += 30.0;
     }
+
+    // Lyrics Provider Selector Button (Left-click cycles all 16 providers; Right-click resets to Auto)
+    let lyr_r = Rect {
+        x: r_ix,
+        y: right_card.y + right_card.h - 110.0,
+        w: r_iw,
+        h: 29.0,
+    };
+    let lyr_pid = LyricsProviderId::from_str_loose(&cfg.media.lyrics_provider);
+    let lyr_txt = format!("Lyrics: {}", lyr_pid.label());
+    register_hit(island, InteractiveId::CycleLyricsProvider, lyr_r, 14.5);
+    draw_sdf_rect(canvas, lyr_r.x, lyr_r.y, lyr_r.w, lyr_r.h, [14.5; 4], palette.secondary_container, transparent, 0.0, opacity);
+    draw_state_layer_hover(canvas, island, InteractiveId::CycleLyricsProvider, lyr_r, 14.5, palette.primary, opacity);
+    fonts.draw_text(canvas, &lyr_txt, lyr_r.x + 10.0, lyr_r.y, lyr_r.w - 20.0, lyr_r.h, font_size::SMALLER, true, palette.on_primary_container, opacity, 0.5);
 
     // MPRIS Source Switcher Button
     let src_r = Rect {
         x: r_ix,
-        y: right_card.y + right_card.h - 82.0,
+        y: right_card.y + right_card.h - 75.0,
         w: r_iw,
-        h: 32.0,
+        h: 29.0,
     };
     let src_txt = format!("Media: {}", sys.dash.mpris_badge_label(&cfg.media.preferred_player));
-    register_hit(island, InteractiveId::CycleMprisSource, src_r, 16.0);
-    draw_sdf_rect(canvas, src_r.x, src_r.y, src_r.w, src_r.h, [16.0; 4], palette.secondary_container, transparent, 0.0, opacity);
-    draw_state_layer_hover(canvas, island, InteractiveId::CycleMprisSource, src_r, 16.0, palette.primary, opacity);
-    fonts.draw_text(canvas, &src_txt, src_r.x + 10.0, src_r.y, src_r.w - 20.0, src_r.h, font_size::SMALLER, true, palette.on_primary_container, opacity, 0.5);
+    register_hit(island, InteractiveId::CycleMprisSource, src_r, 14.5);
+    draw_sdf_rect(canvas, src_r.x, src_r.y, src_r.w, src_r.h, [14.5; 4], palette.surface_container_high, transparent, 0.0, opacity);
+    draw_state_layer_hover(canvas, island, InteractiveId::CycleMprisSource, src_r, 14.5, palette.primary, opacity);
+    fonts.draw_text(canvas, &src_txt, src_r.x + 10.0, src_r.y, src_r.w - 20.0, src_r.h, font_size::SMALLER, true, palette.on_surface, opacity, 0.5);
 
     // Bottom Sync Noctalia Theme Button
     let sync_r = Rect {
         x: r_ix,
-        y: right_card.y + right_card.h - 44.0,
+        y: right_card.y + right_card.h - 40.0,
         w: r_iw,
-        h: 32.0,
+        h: 29.0,
     };
-    register_hit(island, InteractiveId::SyncNoctaliaNow, sync_r, 16.0);
-    draw_sdf_rect(canvas, sync_r.x, sync_r.y, sync_r.w, sync_r.h, [16.0; 4], palette.primary_container, transparent, 0.0, opacity);
-    draw_state_layer_hover(canvas, island, InteractiveId::SyncNoctaliaNow, sync_r, 16.0, palette.primary, opacity);
+    register_hit(island, InteractiveId::SyncNoctaliaNow, sync_r, 14.5);
+    draw_sdf_rect(canvas, sync_r.x, sync_r.y, sync_r.w, sync_r.h, [14.5; 4], palette.primary_container, transparent, 0.0, opacity);
+    draw_state_layer_hover(canvas, island, InteractiveId::SyncNoctaliaNow, sync_r, 14.5, palette.primary, opacity);
     fonts.draw_text(canvas, "Sync Noctalia Colors", sync_r.x, sync_r.y, sync_r.w, sync_r.h, font_size::SMALLER, true, palette.on_primary_container, opacity, 0.5);
 }
