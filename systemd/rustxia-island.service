@@ -1,0 +1,13 @@
+[Unit]
+Description=Rustxia Island — Dynamic Island & Caelestia Dashboard (Wayland)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/rustxia-island daemon
+Restart=on-failure
+RestartSec=2
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=graphical-session.target

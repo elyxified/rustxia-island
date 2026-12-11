@@ -1,0 +1,46 @@
+# Rustxia Island Configuration
+# Stored at ~/.config/rustxia-island/config.toml (live-edited via the in-island Settings button!)
+
+[mode]
+# "dynamic_island" = iOS-style floating pill + metaball split bubble + expanded hub (Lyrics, File Shelf, Timer, Tools)
+# "caelestia"      = Top-edge concave SDF Caelestia dashboard (Dash, Media, Performance, Utilities)
+style = "dynamic_island"
+
+[monitor]
+# Options: "all" | "focused" | "primary" | "connector"
+mode = "all"
+connector = "eDP-1"
+
+[trigger]
+show_on_hover = true
+drag_threshold = 40.0
+hover_strip_height = 4
+horizontal_padding = 28.0
+
+[appearance]
+smoothing = 24.0
+rounding = 28.0
+border_thickness = 0.0
+anim_scale = 1.0
+# Default 0.63 (63%) matches Noctalia frosted-glass bars & widgets
+opacity = 0.63
+# Scale inner cards to match glass translucency
+translucent_cards = true
+# Distance in pixels from the top screen edge in iOS Dynamic Island mode (0..48)
+ios_top_offset = 8.0
+twelve_hour_clock = false
+show_clock_seconds = false
+
+[tabs]
+order = ["dash", "media", "performance", "utilities"]
+default_tab = "dash"
+
+[theme]
+palette_path = "palette.toml"
+transition_ms = 200
+
+[media]
+# "auto" or a specific MPRIS player name/prefix (e.g. "spotify", "mpv", "vlc")
+preferred_player = "auto"
+# Ignore browser MPRIS sources (Zen, Firefox, Chromium, Chrome, Brave) in auto mode so YouTube won't hijack Spotify
+ignore_browsers = false

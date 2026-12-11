@@ -1,0 +1,5905 @@
+//! Analytical SDF & subpixel Canvas renderer for Caelestia Island (Phase 2 & 3).
+//!
+//! Renders:
+//! - Caelestia's living SDF Blob shell (`blob.frag` / `blobshape.cpp` 1:1 port)
+//! - `StateLayer.qml` hover stateOpacity (0.08) + expanding radial press ripples
+//! - `Tabs.qml` with Material Symbols, labels, sliding `m3primary` pill indicator & `1px` separator
+//! - Full **Dash** tab: `User.qml` (Gem OS badge, Pill avatar, speech-bubble WM pill, ClamShell uptime),
+//!   `DateTime.qml` (stacked HH / ••• / MM clock), `Calendar.qml` (month switcher + Sunny today badge),
+//!   `Resources.qml` (animated CPU / RAM / Disk circular progress rings), and compact MPRIS Media card
+//! - Full **Utilities / Quick Settings** tab: `Toggles.qml` (Wi-Fi, Bluetooth, Mic, GameMode, DND),
+//!   `IdleInhibit.qml` (`Keep awake` switch + `Active since` primary chip), `Record.qml` (`wf-recorder`
+//!   + `REC` badge + elapsed timer + Region/Audio chips), and Volume/Brightness `FilledSlider`s.
+
+use std::time::Instant;
+
+use chrono::{Local, Timelike};
+
+use crate::blob::math::cpu_smoothstep;
+use crate::blob::{
+    eval_floating_pill_metaball_sdf, eval_frame_sdf, eval_notch_sdf, prepare_rect,
+    sd_rounded_box4, BlobRect, InvertedFrame,
+};
+use crate::config::{Config, IslandMode, TabId};
+use crate::icons::{draw_icon, Icon};
+use crate::island::{HitTarget, InteractiveId, IosTab, IslandState, Rect};
+use crate::shelf::FileShelf;
+use crate::timer::FocusTimer;
+use crate::cava::{CavaEngine, CAVA_BARS};
+use crate::lyrics::{split_syllable_chars, LyricLine, LyricsProvider, LyricsStatus};
+use crate::media_assets::{MediaAssets, RgbaImage};
+use crate::shapes::{draw_m3_shape, M3ShapeKind};
+use crate::system::{format_mmss, format_throughput, SystemBackend, NET_HISTORY_LEN};
+use crate::text::FontEngine;
+use crate::theme::{Palette, Rgba};
+use crate::tokens::{dashboard, font_size, padding, rounding, spacing};
+
+pub struct Canvas<'a> {
+    data: &'a mut [u8],
+    pub width: i32,
+    pub height: i32,
+    pub scale: i32,
+    pub round_scale: f32,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn new(data: &'a mut [u8], width: i32, height: i32, scale: i32, round_scale: f32) -> Self {
+        Self {
+            data,
+            width,
+            height,
+            scale: scale.max(1),
+            round_scale: round_scale.clamp(0.0, 1.5),
+        }
+    }
+
+    #[inline]
+    pub fn clear_transparent(&mut self) {
+        self.data.fill(0);
+    }
+
+    #[inline(always)]
+    fn write_pixel(&mut self, x: i32, y: i32, argb: u32) {
+        let idx = ((y * self.width + x) * 4) as usize;
+        let bytes = argb.to_ne_bytes();
+        self.data[idx] = bytes[0];
+        self.data[idx + 1] = bytes[1];
+        self.data[idx + 2] = bytes[2];
+        self.data[idx + 3] = bytes[3];
+    }
+
+    #[inline(always)]
+    pub fn blend_rgba_pixel(&mut self, x: i32, y: i32, r: f32, g: f32, b: f32, a: f32) {
+        let sa = (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        if sa == 0 {
+            return;
+        }
+        let sr = ((r.clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u32;
+        let sg = ((g.clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u32;
+        let sb = ((b.clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u32;
+        let src = (sa << 24) | (sr << 16) | (sg << 8) | sb;
+        self.blend_pixel(x, y, src);
+    }
+
+    /// Additive-luminous bloom blend for glowing synced lyrics (adds light without darkening text).
+    #[inline(always)]
+    pub fn blend_glow_pixel(&mut self, x: i32, y: i32, r: f32, g: f32, b: f32, intensity: f32) {
+        let a = intensity.clamp(0.0, 1.0);
+        if a <= 0.002 {
+            return;
+        }
+        let idx = ((y * self.width + x) * 4) as usize;
+        let dst = u32::from_ne_bytes([
+            self.data[idx],
+            self.data[idx + 1],
+            self.data[idx + 2],
+            self.data[idx + 3],
+        ]);
+        let da = (dst >> 24) & 0xff;
+        let dr = (dst >> 16) & 0xff;
+        let dg = (dst >> 8) & 0xff;
+        let db = dst & 0xff;
+
+        let add_r = (r.clamp(0.0, 1.0) * a * 255.0) as u32;
+        let add_g = (g.clamp(0.0, 1.0) * a * 255.0) as u32;
+        let add_b = (b.clamp(0.0, 1.0) * a * 255.0) as u32;
+
+        // Soft screen-additive mix preserving premultiplied alpha cap
+        let oa = (da + (a * 160.0) as u32).min(255);
+        let cap = oa.max(da);
+        let or = (dr + add_r).min(cap);
+        let og = (dg + add_g).min(cap);
+        let ob = (db + add_b).min(cap);
+
+        let out = ((oa << 24) | (or << 16) | (og << 8) | ob).to_ne_bytes();
+        self.data[idx] = out[0];
+        self.data[idx + 1] = out[1];
+        self.data[idx + 2] = out[2];
+        self.data[idx + 3] = out[3];
+    }
+
+    #[inline(always)]
+    fn blend_pixel(&mut self, x: i32, y: i32, src: u32) {
+        let sa = (src >> 24) & 0xff;
+        if sa == 0 {
+            return;
+        }
+        let idx = ((y * self.width + x) * 4) as usize;
+        if sa == 255 {
+            let bytes = src.to_ne_bytes();
+            self.data[idx] = bytes[0];
+            self.data[idx + 1] = bytes[1];
+            self.data[idx + 2] = bytes[2];
+            self.data[idx + 3] = bytes[3];
+            return;
+        }
+        let dst = u32::from_ne_bytes([
+            self.data[idx],
+            self.data[idx + 1],
+            self.data[idx + 2],
+            self.data[idx + 3],
+        ]);
+        let out = blend_over(dst, src).to_ne_bytes();
+        self.data[idx] = out[0];
+        self.data[idx + 1] = out[1];
+        self.data[idx + 2] = out[2];
+        self.data[idx + 3] = out[3];
+    }
+
+    #[inline]
+    fn fill_span_opaque_or_blend(&mut self, y: i32, x0: i32, x1: i32, src: u32, overwrite: bool) {
+        let sx0 = x0.clamp(0, self.width);
+        let sx1 = x1.clamp(0, self.width);
+        if sx0 >= sx1 || y < 0 || y >= self.height {
+            return;
+        }
+        let sa = (src >> 24) & 0xff;
+        if sa == 0 && !overwrite {
+            return;
+        }
+        let row_offset = (y * self.width) as usize;
+        let slice = &mut self.data[(row_offset + sx0 as usize) * 4..(row_offset + sx1 as usize) * 4];
+        if overwrite || sa == 255 {
+            let bytes = src.to_ne_bytes();
+            for px in slice.chunks_exact_mut(4) {
+                px[0] = bytes[0];
+                px[1] = bytes[1];
+                px[2] = bytes[2];
+                px[3] = bytes[3];
+            }
+        } else {
+            for px in slice.chunks_exact_mut(4) {
+                let dst = u32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
+                let out = blend_over(dst, src).to_ne_bytes();
+                px[0] = out[0];
+                px[1] = out[1];
+                px[2] = out[2];
+                px[3] = out[3];
+            }
+        }
+    }
+
+    pub fn draw_circle(&mut self, cx: f32, cy: f32, r: f32, color: Rgba, opacity: f32) {
+        let s = self.scale as f32;
+        let inv = 1.0 / s;
+        let aa = 0.65 * inv;
+        let x0 = ((cx - r - 1.0) * s).floor().max(0.0) as i32;
+        let x1 = ((cx + r + 1.0) * s).ceil().min(self.width as f32) as i32;
+        let y0 = ((cy - r - 1.0) * s).floor().max(0.0) as i32;
+        let y1 = ((cy + r + 1.0) * s).ceil().min(self.height as f32) as i32;
+        for iy in y0..y1 {
+            let py = (iy as f32 + 0.5) * inv - cy;
+            for ix in x0..x1 {
+                let px = (ix as f32 + 0.5) * inv - cx;
+                let d = px.hypot(py) - r;
+                if d < aa {
+                    let cov = if d <= -aa {
+                        1.0
+                    } else {
+                        1.0 - cpu_smoothstep(-aa, aa, d)
+                    };
+                    self.blend_rgba_pixel(ix, iy, color.r, color.g, color.b, color.a * opacity * cov);
+                }
+            }
+        }
+    }
+
+    pub fn draw_circle_ring(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        stroke: f32,
+        color: Rgba,
+        opacity: f32,
+    ) {
+        let s = self.scale as f32;
+        let inv = 1.0 / s;
+        let aa = 0.65 * inv;
+        let hw = stroke * 0.5;
+        let outer = r + hw + 1.0;
+        let x0 = ((cx - outer) * s).floor().max(0.0) as i32;
+        let x1 = ((cx + outer) * s).ceil().min(self.width as f32) as i32;
+        let y0 = ((cy - outer) * s).floor().max(0.0) as i32;
+        let y1 = ((cy + outer) * s).ceil().min(self.height as f32) as i32;
+        for iy in y0..y1 {
+            let py = (iy as f32 + 0.5) * inv - cy;
+            for ix in x0..x1 {
+                let px = (ix as f32 + 0.5) * inv - cx;
+                let d = (px.hypot(py) - r).abs() - hw;
+                if d < aa {
+                    let cov = if d <= -aa {
+                        1.0
+                    } else {
+                        1.0 - cpu_smoothstep(-aa, aa, d)
+                    };
+                    self.blend_rgba_pixel(ix, iy, color.r, color.g, color.b, color.a * opacity * cov);
+                }
+            }
+        }
+    }
+
+    /// Draws an anti-aliased circular progress arc from `start_deg` to `end_deg` (0° = right, 90° = down).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_arc_ring(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        stroke: f32,
+        start_deg: f32,
+        end_deg: f32,
+        color: Rgba,
+        opacity: f32,
+    ) {
+        if (end_deg - start_deg).abs() < 0.5 {
+            return;
+        }
+        let s = self.scale as f32;
+        let inv = 1.0 / s;
+        let aa = 0.65 * inv;
+        let hw = stroke * 0.5;
+        let outer = r + hw + 1.5;
+
+        let a0 = start_deg.to_radians();
+        let a1 = end_deg.to_radians();
+        let span = a1 - a0;
+
+        // Round endcaps
+        let cap0 = (cx + r * a0.cos(), cy + r * a0.sin());
+        let cap1 = (cx + r * a1.cos(), cy + r * a1.sin());
+
+        let x0 = ((cx - outer) * s).floor().max(0.0) as i32;
+        let x1 = ((cx + outer) * s).ceil().min(self.width as f32) as i32;
+        let y0 = ((cy - outer) * s).floor().max(0.0) as i32;
+        let y1 = ((cy + outer) * s).ceil().min(self.height as f32) as i32;
+
+        for iy in y0..y1 {
+            let y = (iy as f32 + 0.5) * inv;
+            let py = y - cy;
+            for ix in x0..x1 {
+                let x = (ix as f32 + 0.5) * inv;
+                let px = x - cx;
+                let ring_d = (px.hypot(py) - r).abs() - hw;
+                if ring_d > aa + 2.0 {
+                    continue;
+                }
+                let mut ang = py.atan2(px);
+                while ang < a0 {
+                    ang += std::f32::consts::TAU;
+                }
+                let d = if ang <= a1 {
+                    ring_d
+                } else {
+                    let d0 = (x - cap0.0).hypot(y - cap0.1) - hw;
+                    let d1 = (x - cap1.0).hypot(y - cap1.1) - hw;
+                    if span >= std::f32::consts::TAU - 0.01 {
+                        ring_d
+                    } else {
+                        d0.min(d1)
+                    }
+                };
+                if d < aa {
+                    let cov = if d <= -aa {
+                        1.0
+                    } else {
+                        1.0 - cpu_smoothstep(-aa, aa, d)
+                    };
+                    self.blend_rgba_pixel(ix, iy, color.r, color.g, color.b, color.a * opacity * cov);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_line(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        stroke: f32,
+        color: Rgba,
+        opacity: f32,
+    ) {
+        let s = self.scale as f32;
+        let inv = 1.0 / s;
+        let aa = 0.65 * inv;
+        let hw = stroke * 0.5;
+        let min_x = ((x0.min(x1) - hw - 1.0) * s).floor().max(0.0) as i32;
+        let max_x = ((x0.max(x1) + hw + 1.0) * s).ceil().min(self.width as f32) as i32;
+        let min_y = ((y0.min(y1) - hw - 1.0) * s).floor().max(0.0) as i32;
+        let max_y = ((y0.max(y1) + hw + 1.0) * s).ceil().min(self.height as f32) as i32;
+
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len_sq = (vx * vx + vy * vy).max(1e-6);
+
+        for iy in min_y..max_y {
+            let py = (iy as f32 + 0.5) * inv;
+            for ix in min_x..max_x {
+                let px = (ix as f32 + 0.5) * inv;
+                let t = (((px - x0) * vx + (py - y0) * vy) / len_sq).clamp(0.0, 1.0);
+                let dist = (px - (x0 + vx * t)).hypot(py - (y0 + vy * t)) - hw;
+                if dist < aa {
+                    let cov = if dist <= -aa {
+                        1.0
+                    } else {
+                        1.0 - cpu_smoothstep(-aa, aa, dist)
+                    };
+                    self.blend_rgba_pixel(ix, iy, color.r, color.g, color.b, color.a * opacity * cov);
+                }
+            }
+        }
+    }
+
+    pub fn draw_triangle(
+        &mut self,
+        p0: (f32, f32),
+        p1: (f32, f32),
+        p2: (f32, f32),
+        color: Rgba,
+        opacity: f32,
+    ) {
+        let s = self.scale as f32;
+        let inv = 1.0 / s;
+        let min_x = ((p0.0.min(p1.0).min(p2.0) - 1.0) * s).floor().max(0.0) as i32;
+        let max_x = ((p0.0.max(p1.0).max(p2.0) + 1.0) * s)
+            .ceil()
+            .min(self.width as f32) as i32;
+        let min_y = ((p0.1.min(p1.1).min(p2.1) - 1.0) * s).floor().max(0.0) as i32;
+        let max_y = ((p0.1.max(p1.1).max(p2.1) + 1.0) * s)
+            .ceil()
+            .min(self.height as f32) as i32;
+
+        let area = (p1.0 - p0.0) * (p2.1 - p0.1) - (p2.0 - p0.0) * (p1.1 - p0.1);
+        if area.abs() < 1e-5 {
+            return;
+        }
+        let sign = area.signum();
+
+        for iy in min_y..max_y {
+            let py = (iy as f32 + 0.5) * inv;
+            for ix in min_x..max_x {
+                let px = (ix as f32 + 0.5) * inv;
+                let e0 = ((p1.0 - p0.0) * (py - p0.1) - (px - p0.0) * (p1.1 - p0.1)) * sign;
+                let e1 = ((p2.0 - p1.0) * (py - p1.1) - (px - p1.0) * (p2.1 - p1.1)) * sign;
+                let e2 = ((p0.0 - p2.0) * (py - p2.1) - (px - p2.0) * (p0.1 - p2.1)) * sign;
+                if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+                    self.blend_rgba_pixel(ix, iy, color.r, color.g, color.b, color.a * opacity);
+                }
+            }
+        }
+    }
+
+    /// Draws a square `RgbaImage` clipped cleanly to an analytical `M3ShapeKind` (or circle if `None`).
+    #[allow(clippy::too_many_arguments)]
+    /// Draws a square `RgbaImage` clipped to a rounded rectangle whose corner radius scales with `canvas.round_scale`.
+    /// At `round_scale == 0.0`, renders a razor-sharp square!
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_rounded_rect_image(
+        &mut self,
+        img: &RgbaImage,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        base_radius: f32,
+        opacity: f32,
+    ) {
+        if size <= 1.0 || opacity <= 0.001 {
+            return;
+        }
+        let s = self.scale as f32;
+        let inv = 1.0 / s;
+        let aa = 0.65 * inv;
+        let half = size * 0.5;
+        let rad = if self.round_scale <= 0.001 {
+            0.0
+        } else {
+            (base_radius * self.round_scale).min(half)
+        };
+        let x0 = ((cx - half - 1.0) * s).floor().max(0.0) as i32;
+        let x1 = ((cx + half + 1.0) * s).ceil().min(self.width as f32) as i32;
+        let y0 = ((cy - half - 1.0) * s).floor().max(0.0) as i32;
+        let y1 = ((cy + half + 1.0) * s).ceil().min(self.height as f32) as i32;
+
+        for iy in y0..y1 {
+            let py = (iy as f32 + 0.5) * inv;
+            let v = (py - (cy - half)) / size;
+            for ix in x0..x1 {
+                let px = (ix as f32 + 0.5) * inv;
+                let d = sd_rounded_box4(px, py, cx, cy, half, half, [rad; 4]);
+                if d < aa {
+                    let cov = if d <= -aa {
+                        1.0
+                    } else {
+                        1.0 - cpu_smoothstep(-aa, aa, d)
+                    };
+                    let u = (px - (cx - half)) / size;
+                    let sample = img.sample_bilinear(u, v);
+                    self.blend_rgba_pixel(
+                        ix,
+                        iy,
+                        sample[0],
+                        sample[1],
+                        sample[2],
+                        sample[3] * opacity * cov,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn draw_masked_image(
+        &mut self,
+        img: &RgbaImage,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        shape: Option<M3ShapeKind>,
+        opacity: f32,
+    ) {
+        if size <= 1.0 || opacity <= 0.001 {
+            return;
+        }
+        let s = self.scale as f32;
+        let inv = 1.0 / s;
+        let aa = 0.65 * inv;
+        let r = size * 0.5;
+        let x0 = ((cx - r - 1.0) * s).floor().max(0.0) as i32;
+        let x1 = ((cx + r + 1.0) * s).ceil().min(self.width as f32) as i32;
+        let y0 = ((cy - r - 1.0) * s).floor().max(0.0) as i32;
+        let y1 = ((cy + r + 1.0) * s).ceil().min(self.height as f32) as i32;
+
+        for iy in y0..y1 {
+            let py = (iy as f32 + 0.5) * inv - cy;
+            let v = (py + r) / size;
+            for ix in x0..x1 {
+                let px = (ix as f32 + 0.5) * inv - cx;
+                let d = match shape {
+                    Some(k) => k.sdf(px, py, r),
+                    None => px.hypot(py) - r,
+                };
+                if d < aa {
+                    let cov = if d <= -aa {
+                        1.0
+                    } else {
+                        1.0 - cpu_smoothstep(-aa, aa, d)
+                    };
+                    let u = (px + r) / size;
+                    let sample = img.sample_bilinear(u, v);
+                    self.blend_rgba_pixel(
+                        ix,
+                        iy,
+                        sample[0],
+                        sample[1],
+                        sample[2],
+                        sample[3] * opacity * cov,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Draws an animated sinusoidal wavy progress line (`wavyline.cpp` parity).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_wavy_line(
+        &mut self,
+        x0: f32,
+        y_center: f32,
+        length: f32,
+        stroke: f32,
+        amplitude: f32,
+        wavelength: f32,
+        phase: f32,
+        color: Rgba,
+        opacity: f32,
+    ) {
+        if length <= 1.0 || opacity <= 0.001 {
+            return;
+        }
+        let s = self.scale as f32;
+        let inv = 1.0 / s;
+        let aa = 0.65 * inv;
+        let hw = stroke * 0.5;
+        let max_y_off = amplitude + hw + 1.5;
+
+        let px0 = ((x0 - hw - 1.0) * s).floor().max(0.0) as i32;
+        let px1 = ((x0 + length + hw + 1.0) * s)
+            .ceil()
+            .min(self.width as f32) as i32;
+        let py0 = ((y_center - max_y_off) * s).floor().max(0.0) as i32;
+        let py1 = ((y_center + max_y_off) * s)
+            .ceil()
+            .min(self.height as f32) as i32;
+
+        let omega = std::f32::consts::TAU / wavelength.max(8.0);
+        let x1 = x0 + length;
+
+        for iy in py0..py1 {
+            let py = (iy as f32 + 0.5) * inv;
+            for ix in px0..px1 {
+                let px = (ix as f32 + 0.5) * inv;
+                let clamped_x = px.clamp(x0, x1);
+                let wave_y = y_center + amplitude * ((clamped_x - x0) * omega - phase).sin();
+                // Correct Euclidean distance using curve slope |dy/dx|
+                let slope = amplitude * omega * ((clamped_x - x0) * omega - phase).cos();
+                let dist = if px >= x0 && px <= x1 {
+                    (py - wave_y).abs() / (1.0 + slope * slope).sqrt() - hw
+                } else {
+                    (px - clamped_x).hypot(py - wave_y) - hw
+                };
+                if dist < aa {
+                    let cov = if dist <= -aa {
+                        1.0
+                    } else {
+                        1.0 - cpu_smoothstep(-aa, aa, dist)
+                    };
+                    self.blend_rgba_pixel(
+                        ix,
+                        iy,
+                        color.r,
+                        color.g,
+                        color.b,
+                        color.a * opacity * cov,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Draws a smooth filled-area sparkline matching `sparklineitem.cpp`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_sparkline(
+        &mut self,
+        rect: Rect,
+        values: &[f32],
+        history_len: usize,
+        max_val: f32,
+        stroke: f32,
+        color: Rgba,
+        fill_alpha: f32,
+        opacity: f32,
+    ) {
+        if values.len() < 2 || history_len < 2 || rect.w <= 2.0 || rect.h <= 2.0 {
+            return;
+        }
+        let max_v = max_val.max(1.0);
+        let step_x = rect.w / (history_len - 1) as f32;
+        let len = values.len();
+        let start_x = rect.x + rect.w - (len - 1) as f32 * step_x;
+
+        // 1. Filled area under curve (fast column scan)
+        let s = self.scale as f32;
+        let inv = 1.0 / s;
+        let bottom_py = ((rect.y + rect.h) * s).floor().min(self.height as f32) as i32;
+        let x_start_px = (start_x.max(rect.x) * s).floor().max(0.0) as i32;
+        let x_end_px = ((rect.x + rect.w) * s).ceil().min(self.width as f32) as i32;
+
+        for ix in x_start_px..x_end_px {
+            let lx = (ix as f32 + 0.5) * inv;
+            let fidx = ((lx - start_x) / step_x).clamp(0.0, (len - 1) as f32);
+            let i0 = fidx.floor() as usize;
+            let i1 = (i0 + 1).min(len - 1);
+            let frac = fidx - i0 as f32;
+            let v = values[i0] + (values[i1] - values[i0]) * frac;
+            let top_y = rect.y + rect.h - (v / max_v).clamp(0.0, 1.0) * (rect.h - 4.0) - 2.0;
+            let top_py = (top_y * s).ceil().max(rect.y * s) as i32;
+            for iy in top_py..bottom_py {
+                if iy >= 0 && iy < self.height {
+                    // Subtle vertical gradient from fill_alpha at top to 25% at bottom
+                    let gy = ((iy as f32 * inv - top_y) / (rect.y + rect.h - top_y).max(1.0))
+                        .clamp(0.0, 1.0);
+                    let a = fill_alpha * (1.0 - gy * 0.72) * opacity;
+                    self.blend_rgba_pixel(ix, iy, color.r, color.g, color.b, a);
+                }
+            }
+        }
+
+        // 2. Anti-aliased line stroke
+        let mut prev_x = start_x;
+        let mut prev_y =
+            rect.y + rect.h - (values[0] / max_v).clamp(0.0, 1.0) * (rect.h - 4.0) - 2.0;
+        for (i, &val) in values.iter().enumerate().skip(1) {
+            let x = start_x + i as f32 * step_x;
+            let y = rect.y + rect.h - (val / max_v).clamp(0.0, 1.0) * (rect.h - 4.0) - 2.0;
+            self.draw_line(prev_x, prev_y, x, y, stroke, color, opacity);
+            prev_x = x;
+            prev_y = y;
+        }
+    }
+}
+
+
+#[inline(always)]
+fn pack_premul(c: Rgba, alpha_mult: f32) -> u32 {
+    let a = (c.a * alpha_mult).clamp(0.0, 1.0);
+    if a <= 0.001 {
+        return 0;
+    }
+    let a8 = (a * 255.0 + 0.5) as u32;
+    let r8 = ((c.r.clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u32;
+    let g8 = ((c.g.clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u32;
+    let b8 = ((c.b.clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u32;
+    (a8 << 24) | (r8 << 16) | (g8 << 8) | b8
+}
+
+#[inline(always)]
+fn blend_over(dst: u32, src: u32) -> u32 {
+    let sa = (src >> 24) & 0xff;
+    let inv = 255 - sa;
+    let da = (dst >> 24) & 0xff;
+    let dr = (dst >> 16) & 0xff;
+    let dg = (dst >> 8) & 0xff;
+    let db = dst & 0xff;
+
+    let sr = (src >> 16) & 0xff;
+    let sg = (src >> 8) & 0xff;
+    let sb = src & 0xff;
+
+    let oa = (sa + ((da * inv + 127) / 255)).min(255);
+    let or = (sr + ((dr * inv + 127) / 255)).min(255);
+    let og = (sg + ((dg * inv + 127) / 255)).min(255);
+    let ob = (sb + ((db * inv + 127) / 255)).min(255);
+    (oa << 24) | (or << 16) | (og << 8) | ob
+}
+
+/// Renders the entire island frame, updating interactive `hit_targets` along the way.
+#[allow(clippy::too_many_arguments)]
+pub fn render_island(
+    canvas: &mut Canvas<'_>,
+    logical_w: f32,
+    logical_h: f32,
+    island: &mut IslandState,
+    palette: &Palette,
+    cfg: &Config,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    assets: &MediaAssets,
+    cava: &mut CavaEngine,
+    lyrics: &LyricsProvider,
+    shelf: &FileShelf,
+    timer: &FocusTimer,
+    now: Instant,
+    elapsed_sec: f32,
+) {
+    canvas.clear_transparent();
+    island.hit_targets.clear();
+
+    let glass_pal = glass_palette(*palette, cfg);
+    let palette = &glass_pal;
+
+    if cfg.mode.style == IslandMode::DynamicIsland {
+        draw_ios_dynamic_island(
+            canvas,
+            logical_w,
+            logical_h,
+            island,
+            palette,
+            cfg,
+            fonts,
+            sys,
+            assets,
+            cava,
+            lyrics,
+            shelf,
+            timer,
+            elapsed_sec,
+        );
+        draw_active_ripples(canvas, island, palette, 1.0, now);
+        return;
+    }
+
+    let border_mode = cfg.appearance.border_thickness > 0.5;
+    if !island.is_visible(cfg) && !border_mode {
+        return;
+    }
+
+    // 1. Living Caelestia SDF Blob shell
+    draw_island_blob(canvas, logical_w, logical_h, island, palette, cfg, border_mode);
+
+    if !island.is_visible(cfg) {
+        return;
+    }
+
+    let ui_opacity = island.opacity(cfg);
+
+    // 2. Exact Caelestia Tabs.qml + Settings Gear button
+    draw_tab_bar(canvas, logical_w, island, palette, cfg, fonts, ui_opacity);
+
+    // 3. Active Tab Content (or in-island Settings panel)
+    if island.settings_open {
+        let content = island.content_rect(logical_w, cfg);
+        draw_settings_panel(canvas, island, content, palette, cfg, fonts, sys, ui_opacity);
+    } else {
+        let tab = cfg
+            .tabs
+            .order
+            .get(island.active_tab)
+            .copied()
+            .unwrap_or(TabId::Dash);
+
+        match tab {
+            TabId::Dash => {
+                draw_dash_tab(canvas, logical_w, island, palette, cfg, fonts, sys, assets, ui_opacity)
+            }
+            TabId::Utilities => {
+                draw_utilities_tab(canvas, logical_w, island, palette, cfg, fonts, sys, ui_opacity)
+            }
+            TabId::Media => draw_media_tab(
+                canvas,
+                logical_w,
+                island,
+                palette,
+                cfg,
+                fonts,
+                sys,
+                assets,
+                cava,
+                lyrics,
+                ui_opacity,
+                elapsed_sec,
+            ),
+            TabId::Performance => {
+                draw_performance_tab(canvas, logical_w, island, palette, cfg, fonts, sys, ui_opacity)
+            }
+        }
+    }
+
+    // 4. StateLayer.qml press ripples clipped cleanly to their widget bounds
+    draw_active_ripples(canvas, island, palette, ui_opacity, now);
+}
+
+fn register_hit(island: &mut IslandState, id: InteractiveId, rect: Rect, radius: f32) {
+    island.hit_targets.push(HitTarget { id, rect, radius });
+}
+
+fn draw_state_layer_hover(
+    canvas: &mut Canvas<'_>,
+    island: &IslandState,
+    id: InteractiveId,
+    rect: Rect,
+    radius: f32,
+    tint: Rgba,
+    opacity: f32,
+) {
+    if island.hovered_target == Some(id) {
+        draw_sdf_rect(
+            canvas,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            [radius; 4],
+            tint.with_alpha(0.08),
+            Rgba::new(0.0, 0.0, 0.0, 0.0),
+            0.0,
+            opacity,
+        );
+    }
+}
+
+fn draw_active_ripples(
+    canvas: &mut Canvas<'_>,
+    island: &IslandState,
+    palette: &Palette,
+    opacity: f32,
+    now: Instant,
+) {
+    let scale = canvas.scale as f32;
+    let inv = 1.0 / scale;
+    let rs = canvas.round_scale;
+    for ripple in &island.ripples {
+        let Some((rad, alpha)) = ripple.sample(now) else {
+            continue;
+        };
+        // Track the widget's LIVE current rect so resizing/switching tabs never leaves a ghost ripple!
+        let Some(target) = island.hit_targets.iter().find(|t| t.id == ripple.target_id) else {
+            continue;
+        };
+        let b = target.rect;
+        let cx = b.x + b.w * 0.5;
+        let cy = b.y + b.h * 0.5;
+        let hw = b.w * 0.5;
+        let hh = b.h * 0.5;
+        let r = if rs <= 0.001 {
+            0.0
+        } else {
+            (target.radius * rs).min(hw.min(hh))
+        };
+        let press_x = b.x + ripple.local_x.clamp(0.0, b.w);
+        let press_y = b.y + ripple.local_y.clamp(0.0, b.h);
+
+        let x0 = (b.x * scale).floor().max(0.0) as i32;
+        let x1 = ((b.x + b.w) * scale).ceil().min(canvas.width as f32) as i32;
+        let y0 = (b.y * scale).floor().max(0.0) as i32;
+        let y1 = ((b.y + b.h) * scale).ceil().min(canvas.height as f32) as i32;
+
+        for iy in y0..y1 {
+            let py = (iy as f32 + 0.5) * inv;
+            for ix in x0..x1 {
+                let px = (ix as f32 + 0.5) * inv;
+                let dist = (px - press_x).hypot(py - press_y);
+                if dist > rad {
+                    continue;
+                }
+                if sd_rounded_box4(px, py, cx, cy, hw, hh, [r; 4]) <= 0.0 {
+                    let edge = 1.0 - cpu_smoothstep(rad * 0.78, rad, dist);
+                    canvas.blend_rgba_pixel(
+                        ix,
+                        iy,
+                        palette.on_surface.r,
+                        palette.on_surface.g,
+                        palette.on_surface.b,
+                        alpha * edge * opacity,
+                    );
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Exact Port of `Tabs.qml`
+// =============================================================================
+
+fn draw_tab_bar(
+    canvas: &mut Canvas<'_>,
+    logical_w: f32,
+    island: &mut IslandState,
+    palette: &Palette,
+    cfg: &Config,
+    fonts: &mut FontEngine,
+    opacity: f32,
+) {
+    let tabs = island.tab_rects(logical_w, cfg);
+    if tabs.is_empty() {
+        return;
+    }
+
+    let first = tabs[0];
+    let last = tabs[tabs.len() - 1];
+    let bar_w = (last.x + last.w) - first.x;
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+
+    for (i, r) in tabs.iter().enumerate() {
+        let tab_id = cfg.tabs.order[i];
+        let is_current = !island.settings_open && i == island.active_tab;
+        let hit_id = InteractiveId::Tab(i);
+
+        // StateLayer pill behind icon + label (matches Tabs.qml StateLayer)
+        let label = tab_id.label();
+        let text_w = fonts.measure_width(label, font_size::NORMAL, is_current);
+        let pill_w = (text_w + padding::LARGE * 2.0).max(84.0).min(r.w - 8.0);
+        let pill_h = r.h - 4.0;
+        let pill_rect = Rect {
+            x: r.x + (r.w - pill_w) * 0.5,
+            y: r.y + 2.0,
+            w: pill_w,
+            h: pill_h,
+        };
+
+        register_hit(island, hit_id, pill_rect, rounding::MEDIUM);
+        let tint = if is_current {
+            palette.primary
+        } else {
+            palette.on_surface
+        };
+        draw_state_layer_hover(canvas, island, hit_id, pill_rect, rounding::MEDIUM, tint, opacity);
+
+        let fg = if is_current {
+            palette.primary
+        } else {
+            palette.on_surface_variant
+        };
+        let icon = match tab_id {
+            TabId::Dash => Icon::Dashboard,
+            TabId::Media => Icon::QueueMusic,
+            TabId::Performance => Icon::Speed,
+            TabId::Utilities => Icon::Tune,
+        };
+
+        draw_icon(
+            canvas,
+            icon,
+            r.x + r.w * 0.5,
+            r.y + 13.0,
+            18.0,
+            fg,
+            opacity,
+            is_current,
+        );
+        fonts.draw_text(
+            canvas,
+            label,
+            r.x,
+            r.y + 24.0,
+            r.w,
+            18.0,
+            font_size::NORMAL,
+            is_current,
+            fg,
+            opacity,
+            0.5,
+        );
+    }
+
+    // Sliding primary indicator pill (`Tabs.qml`: height 3, radius full)
+    let slot_w = bar_w / tabs.len() as f32;
+    let ind_w = island.indicator_width.value();
+    let ind_cx = first.x + (island.indicator_pos.value() + 0.5) * slot_w;
+    let ind_h = dashboard::TAB_INDICATOR_HEIGHT;
+    let ind_y = first.y + first.h + 2.0;
+
+    draw_sdf_rect(
+        canvas,
+        ind_cx - ind_w * 0.5,
+        ind_y,
+        ind_w,
+        ind_h,
+        [ind_h * 0.5; 4],
+        palette.primary,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    // Settings Gear button on right side of tab bar
+    let gear_r = island.caelestia_settings_btn_rect(logical_w, cfg);
+    register_hit(island, InteractiveId::ToggleSettings, gear_r, gear_r.h * 0.5);
+    let gear_bg = if island.settings_open {
+        palette.primary_container
+    } else {
+        palette.surface_container_high
+    };
+    let gear_fg = if island.settings_open {
+        palette.primary
+    } else {
+        palette.on_surface_variant
+    };
+    draw_sdf_rect(
+        canvas,
+        gear_r.x,
+        gear_r.y,
+        gear_r.w,
+        gear_r.h,
+        [gear_r.h * 0.5; 4],
+        gear_bg,
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_state_layer_hover(
+        canvas,
+        island,
+        InteractiveId::ToggleSettings,
+        gear_r,
+        gear_r.h * 0.5,
+        palette.primary,
+        opacity,
+    );
+    draw_icon(
+        canvas,
+        Icon::Settings,
+        gear_r.x + gear_r.w * 0.5,
+        gear_r.y + gear_r.h * 0.5,
+        18.0,
+        gear_fg,
+        opacity,
+        island.settings_open,
+    );
+
+    // 1px m3outlineVariant separator (`Tabs.qml`) spanning full island width
+    let full_bar_w = (gear_r.x + gear_r.w) - first.x;
+    draw_sdf_rect(
+        canvas,
+        first.x,
+        ind_y + ind_h,
+        full_bar_w,
+        1.0,
+        [0.0; 4],
+        palette.outline_variant.with_alpha(0.55),
+        transparent,
+        0.0,
+        opacity,
+    );
+}
+
+// =============================================================================
+// Exact Port of `Dash.qml` (User, DateTime, Calendar, Resources, Media)
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dash_tab(
+    canvas: &mut Canvas<'_>,
+    logical_w: f32,
+    island: &mut IslandState,
+    palette: &Palette,
+    cfg: &Config,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    assets: &MediaAssets,
+    opacity: f32,
+) {
+    let content = island.content_rect(logical_w, cfg);
+    let gap = spacing::MEDIUM;
+    let card_bg = palette.surface_container;
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+
+    let col_left_w = 376.0_f32.min(content.w * 0.56);
+    let col_dt_w = dashboard::DATE_TIME_WIDTH;
+    let col_res_w = 74.0;
+    let col_media_w = (content.w - col_left_w - col_res_w - gap * 2.0).max(180.0);
+
+    let top_row_h = 116.0;
+    let bot_row_h = (content.h - top_row_h - gap).max(180.0);
+    let bot_row_y = content.y + top_row_h + gap;
+
+    // -------------------------------------------------------------------------
+    // 1. User Card (`User.qml` — top-left, 340 x 116, radius extraLarge = 28)
+    // -------------------------------------------------------------------------
+    let user_rect = Rect {
+        x: content.x,
+        y: content.y,
+        w: col_left_w,
+        h: top_row_h,
+    };
+    draw_sdf_rect(
+        canvas,
+        user_rect.x,
+        user_rect.y,
+        user_rect.w,
+        user_rect.h,
+        [rounding::EXTRA_LARGE; 4],
+        card_bg,
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_user_card(canvas, user_rect, palette, fonts, sys, assets, opacity);
+
+    // -------------------------------------------------------------------------
+    // 2. DateTime Card (`DateTime.qml` — bottom-left col 0, 110 wide, radius large = 16)
+    // -------------------------------------------------------------------------
+    let dt_rect = Rect {
+        x: content.x,
+        y: bot_row_y,
+        w: col_dt_w,
+        h: bot_row_h,
+    };
+    draw_sdf_rect(
+        canvas,
+        dt_rect.x,
+        dt_rect.y,
+        dt_rect.w,
+        dt_rect.h,
+        [rounding::LARGE; 4],
+        card_bg,
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_datetime_card(canvas, dt_rect, palette, cfg, fonts, opacity);
+
+    // -------------------------------------------------------------------------
+    // 3. Calendar Card (`Calendar.qml` — bottom-center, radius extraLarge = 28)
+    // -------------------------------------------------------------------------
+    let cal_x = content.x + col_dt_w + gap;
+    let cal_w = (col_left_w - col_dt_w - gap).max(200.0);
+    let cal_rect = Rect {
+        x: cal_x,
+        y: bot_row_y,
+        w: cal_w,
+        h: bot_row_h,
+    };
+    draw_sdf_rect(
+        canvas,
+        cal_rect.x,
+        cal_rect.y,
+        cal_rect.w,
+        cal_rect.h,
+        [rounding::EXTRA_LARGE; 4],
+        card_bg,
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_calendar_card(canvas, island, cal_rect, palette, fonts, sys, opacity);
+
+    // -------------------------------------------------------------------------
+    // 4. Resources Card (`Resources.qml` — top+bottom col 1, 74 wide, radius large = 16)
+    // -------------------------------------------------------------------------
+    let res_x = content.x + col_left_w + gap;
+    let res_rect = Rect {
+        x: res_x,
+        y: content.y,
+        w: col_res_w,
+        h: content.h,
+    };
+    draw_sdf_rect(
+        canvas,
+        res_rect.x,
+        res_rect.y,
+        res_rect.w,
+        res_rect.h,
+        [rounding::LARGE; 4],
+        card_bg,
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_resources_card(canvas, res_rect, island, palette, opacity);
+
+    // -------------------------------------------------------------------------
+    // 5. Compact Media Card (`dash/Media.qml` — full-height right col, radius extraLarge*2)
+    // -------------------------------------------------------------------------
+    let media_x = res_x + col_res_w + gap;
+    let media_rect = Rect {
+        x: media_x,
+        y: content.y,
+        w: col_media_w,
+        h: content.h,
+    };
+    draw_sdf_rect(
+        canvas,
+        media_rect.x,
+        media_rect.y,
+        media_rect.w,
+        media_rect.h,
+        [rounding::EXTRA_LARGE * 1.6; 4],
+        card_bg,
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_dash_media_card(canvas, island, media_rect, palette, fonts, sys, assets, opacity);
+}
+
+fn draw_user_card(
+    canvas: &mut Canvas<'_>,
+    r: Rect,
+    palette: &Palette,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    assets: &MediaAssets,
+    opacity: f32,
+) {
+    let pad = padding::LARGE;
+    let inner_x = r.x + pad;
+    let inner_y = r.y + pad;
+    let inner_h = r.h - pad * 2.0;
+
+    // Gem OS logo badge (`User.qml` logoShape)
+    let logo_box = dashboard::LOGO_SIZE + padding::SMALL * 2.0;
+    let logo_cx = inner_x + padding::EXTRA_SMALL + logo_box * 0.5;
+    let logo_cy = inner_y + logo_box * 0.5;
+    draw_m3_shape(
+        canvas,
+        M3ShapeKind::Gem,
+        logo_cx,
+        logo_cy,
+        logo_box,
+        palette.primary_container,
+        opacity,
+    );
+    draw_icon(
+        canvas,
+        Icon::Dashboard,
+        logo_cx,
+        logo_cy,
+        18.0,
+        palette.on_primary_container,
+        opacity,
+        true,
+    );
+
+    // Pill profile avatar (`User.qml` pfpContainer)
+    let pfp_size = inner_h;
+    let pfp_x = inner_x + logo_box - 12.0;
+    let pfp_cx = pfp_x + pfp_size * 0.5;
+    let pfp_cy = inner_y + pfp_size * 0.5;
+    draw_m3_shape(
+        canvas,
+        M3ShapeKind::Pill,
+        pfp_cx,
+        pfp_cy,
+        pfp_size,
+        palette.surface_container_highest,
+        opacity,
+    );
+    if let Some(face) = assets.face_image() {
+        canvas.draw_masked_image(&face, pfp_cx, pfp_cy, pfp_size, Some(M3ShapeKind::Pill), opacity);
+    } else {
+        draw_icon(
+            canvas,
+            Icon::Person,
+            pfp_cx,
+            pfp_cy,
+            pfp_size * 0.46,
+            palette.on_surface_variant,
+            opacity,
+            true,
+        );
+    }
+
+    // Speech-bubble WM pill (`User.qml` bubble1, bubble2, wmContainer)
+    let pfp_right = pfp_x + pfp_size;
+    let wm_text = format!("{}...", sys.dash.wm_name);
+    let wm_w = (fonts.measure_width(&wm_text, font_size::SMALLER, false) + 46.0)
+        .min((r.x + r.w - pfp_right - 22.0).max(80.0));
+    let wm_h = 26.0;
+    let wm_x = pfp_right + 14.0;
+    let wm_y = inner_y + 2.0;
+
+    canvas.draw_circle(pfp_right + 9.0, wm_y + wm_h + 7.0, 4.5, palette.secondary_container, opacity);
+    canvas.draw_circle(pfp_right + 16.0, wm_y + wm_h, 7.0, palette.secondary_container, opacity);
+
+    draw_sdf_rect(
+        canvas,
+        wm_x,
+        wm_y,
+        wm_w,
+        wm_h,
+        [rounding::LARGE_INCREASED; 4],
+        palette.secondary_container,
+        Rgba::new(0.0, 0.0, 0.0, 0.0),
+        0.0,
+        opacity,
+    );
+    draw_icon(
+        canvas,
+        Icon::Window,
+        wm_x + 14.0,
+        wm_y + wm_h * 0.5,
+        13.0,
+        palette.on_primary_container,
+        opacity,
+        false,
+    );
+    fonts.draw_text(
+        canvas,
+        &wm_text,
+        wm_x + 24.0,
+        wm_y,
+        wm_w - 30.0,
+        wm_h,
+        font_size::SMALLER,
+        false,
+        palette.on_primary_container,
+        opacity,
+        0.0,
+    );
+
+    // ClamShell uptime badge + `up X` label (`User.qml` uptimeShape)
+    let up_size = dashboard::UPTIME_SIZE + padding::SMALL;
+    let up_cx = pfp_right - 6.0 + up_size * 0.5;
+    let up_cy = inner_y + inner_h - up_size * 0.5 + 2.0;
+    draw_m3_shape(
+        canvas,
+        M3ShapeKind::ClamShell,
+        up_cx,
+        up_cy,
+        up_size,
+        palette.tertiary,
+        opacity,
+    );
+    draw_icon(
+        canvas,
+        Icon::Uptime,
+        up_cx,
+        up_cy,
+        16.0,
+        palette.surface,
+        opacity,
+        false,
+    );
+
+    let up_label = format!("up {}", sys.dash.uptime_short);
+    let label_x = up_cx + up_size * 0.5 + spacing::SMALL;
+    fonts.draw_text(
+        canvas,
+        &up_label,
+        label_x,
+        up_cy - 11.0,
+        (r.x + r.w - label_x - pad).max(40.0),
+        22.0,
+        font_size::NORMAL,
+        false,
+        palette.on_surface,
+        opacity,
+        0.0,
+    );
+}
+
+fn draw_datetime_card(
+    canvas: &mut Canvas<'_>,
+    r: Rect,
+    palette: &Palette,
+    cfg: &Config,
+    fonts: &mut FontEngine,
+    opacity: f32,
+) {
+    let now = Local::now();
+    let hour_str = if cfg.appearance.twelve_hour_clock {
+        now.format("%I").to_string()
+    } else {
+        now.format("%H").to_string()
+    };
+    let min_str = now.format("%M").to_string();
+
+    let total_block_h = if cfg.appearance.show_clock_seconds || cfg.appearance.twelve_hour_clock {
+        142.0
+    } else {
+        112.0
+    };
+    let mut y = r.y + (r.h - total_block_h) * 0.5;
+
+    // Stacked Hour (`DateTime.qml`: size 28, weight DemiBold, m3secondary)
+    fonts.draw_text(
+        canvas,
+        &hour_str,
+        r.x,
+        y,
+        r.w,
+        34.0,
+        font_size::EXTRA_LARGE,
+        true,
+        palette.secondary,
+        opacity,
+        0.5,
+    );
+    y += 34.0;
+
+    // Three primary dots (`•••`)
+    let dot_r = 3.0;
+    let mid_y = y + 12.0;
+    for dx in [-11.0_f32, 0.0, 11.0] {
+        canvas.draw_circle(r.x + r.w * 0.5 + dx, mid_y, dot_r, palette.primary, opacity);
+    }
+    y += 24.0;
+
+    // Stacked Minute
+    fonts.draw_text(
+        canvas,
+        &min_str,
+        r.x,
+        y,
+        r.w,
+        34.0,
+        font_size::EXTRA_LARGE,
+        true,
+        palette.secondary,
+        opacity,
+        0.5,
+    );
+    y += 36.0;
+
+    if cfg.appearance.show_clock_seconds {
+        let sec_str = format!(":{:02}", now.second());
+        fonts.draw_text(
+            canvas,
+            &sec_str,
+            r.x,
+            y,
+            r.w,
+            22.0,
+            font_size::LARGE,
+            true,
+            palette.primary,
+            opacity,
+            0.5,
+        );
+    } else if cfg.appearance.twelve_hour_clock {
+        let ampm = now.format("%p").to_string();
+        fonts.draw_text(
+            canvas,
+            &ampm,
+            r.x,
+            y,
+            r.w,
+            22.0,
+            font_size::LARGE,
+            true,
+            palette.primary,
+            opacity,
+            0.5,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_calendar_card(
+    canvas: &mut Canvas<'_>,
+    island: &mut IslandState,
+    r: Rect,
+    palette: &Palette,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    opacity: f32,
+) {
+    let pad = padding::MEDIUM;
+    let inner_x = r.x + pad;
+    let inner_w = r.w - pad * 2.0;
+    let mut y = r.y + pad;
+
+    // Month header row (`chevron_left`, Month Year title, `chevron_right`)
+    let nav_h = 26.0;
+    let btn_w = 26.0;
+
+    let prev_rect = Rect {
+        x: inner_x,
+        y,
+        w: btn_w,
+        h: nav_h,
+    };
+    let next_rect = Rect {
+        x: inner_x + inner_w - btn_w,
+        y,
+        w: btn_w,
+        h: nav_h,
+    };
+    let title_rect = Rect {
+        x: inner_x + btn_w + 4.0,
+        y,
+        w: inner_w - (btn_w + 4.0) * 2.0,
+        h: nav_h,
+    };
+
+    register_hit(island, InteractiveId::CalPrevMonth, prev_rect, nav_h * 0.5);
+    register_hit(island, InteractiveId::CalNextMonth, next_rect, nav_h * 0.5);
+    register_hit(island, InteractiveId::CalToday, title_rect, nav_h * 0.5);
+
+    draw_state_layer_hover(canvas, island, InteractiveId::CalPrevMonth, prev_rect, nav_h * 0.5, palette.on_surface, opacity);
+    draw_state_layer_hover(canvas, island, InteractiveId::CalNextMonth, next_rect, nav_h * 0.5, palette.on_surface, opacity);
+    draw_state_layer_hover(canvas, island, InteractiveId::CalToday, title_rect, nav_h * 0.5, palette.primary, opacity);
+
+    draw_icon(canvas, Icon::ChevronLeft, prev_rect.x + btn_w * 0.5, y + nav_h * 0.5, 14.0, palette.on_surface, opacity, false);
+    draw_icon(canvas, Icon::ChevronRight, next_rect.x + btn_w * 0.5, y + nav_h * 0.5, 14.0, palette.on_surface, opacity, false);
+
+    let title = sys.calendar_title();
+    fonts.draw_text(
+        canvas,
+        &title,
+        title_rect.x,
+        y,
+        title_rect.w,
+        nav_h,
+        font_size::LARGER,
+        true,
+        palette.primary,
+        opacity,
+        0.5,
+    );
+    y += nav_h + 4.0;
+
+    // Day-of-week header (`DayOfWeekRow`)
+    let days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let cell_w = inner_w / 7.0;
+    let dow_h = 18.0;
+    for (i, d_label) in days.iter().enumerate() {
+        let fg = if i == 0 || i == 6 {
+            palette.tertiary
+        } else {
+            palette.on_surface
+        };
+        fonts.draw_text(
+            canvas,
+            d_label,
+            inner_x + cell_w * i as f32,
+            y,
+            cell_w,
+            dow_h,
+            font_size::SMALL,
+            true,
+            fg,
+            opacity,
+            0.5,
+        );
+    }
+    y += dow_h + 2.0;
+
+    // 6x7 MonthGrid with `MaterialShape.Sunny` today indicator (`Calendar.qml`)
+    let grid_h = (r.y + r.h - pad - y).max(120.0);
+    let cell_h = grid_h / 6.0;
+    let cells = sys.calendar_cells();
+
+    for (idx, (day, is_curr, is_today, is_weekend)) in cells.iter().enumerate() {
+        let row = idx / 7;
+        let col = idx % 7;
+        let cx = inner_x + cell_w * (col as f32 + 0.5);
+        let cy = y + cell_h * (row as f32 + 0.5);
+
+        if *is_today {
+            let badge_size = cell_w.min(cell_h) * 0.94;
+            draw_m3_shape(
+                canvas,
+                M3ShapeKind::Sunny,
+                cx,
+                cy,
+                badge_size,
+                palette.primary,
+                opacity,
+            );
+        }
+
+        let fg = if *is_today {
+            palette.on_primary
+        } else if *is_weekend {
+            palette.tertiary
+        } else {
+            palette.on_surface_variant
+        };
+        let day_alpha = if *is_today || *is_curr { opacity } else { opacity * 0.4 };
+
+        fonts.draw_text(
+            canvas,
+            &day.to_string(),
+            inner_x + cell_w * col as f32,
+            y + cell_h * row as f32,
+            cell_w,
+            cell_h,
+            font_size::SMALL,
+            *is_today,
+            fg,
+            day_alpha,
+            0.5,
+        );
+    }
+}
+
+fn draw_resources_card(
+    canvas: &mut Canvas<'_>,
+    r: Rect,
+    island: &IslandState,
+    palette: &Palette,
+    opacity: f32,
+) {
+    let pad = padding::LARGE;
+    let inner_h = (r.h - pad * 2.0).max(150.0);
+    let slot_h = (inner_h - spacing::MEDIUM * 2.0) / 3.0;
+    let ring_r = ((r.w - pad * 2.0).min(slot_h) * 0.5).max(18.0);
+    let stroke = dashboard::RESOURCE_PROGRESS_THICKNESS;
+    let cx = r.x + r.w * 0.5;
+
+    let items = [
+        (Icon::Cpu, island.cpu_anim.value(), palette.primary),
+        (Icon::Memory, island.mem_anim.value(), palette.tertiary),
+        (Icon::Storage, island.storage_anim.value(), palette.secondary),
+    ];
+
+    for (i, (icon, val, fg)) in items.iter().enumerate() {
+        let cy = r.y + pad + slot_h * 0.5 + i as f32 * (slot_h + spacing::MEDIUM);
+        // Track ring
+        canvas.draw_circle_ring(
+            cx,
+            cy,
+            ring_r - stroke * 0.5,
+            stroke,
+            palette.surface_container_highest,
+            opacity,
+        );
+        // Active progress arc starting at 12 o'clock (-90°)
+        let sweep = val.clamp(0.0, 1.0) * 360.0;
+        if sweep > 1.0 {
+            canvas.draw_arc_ring(
+                cx,
+                cy,
+                ring_r - stroke * 0.5,
+                stroke,
+                -90.0,
+                -90.0 + sweep,
+                *fg,
+                opacity,
+            );
+        }
+        draw_icon(canvas, *icon, cx, cy, 17.0, *fg, opacity, false);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_dash_media_card(
+    canvas: &mut Canvas<'_>,
+    island: &mut IslandState,
+    r: Rect,
+    palette: &Palette,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    assets: &MediaAssets,
+    opacity: f32,
+) {
+    let pad = padding::LARGE;
+    let inner_w = r.w - pad * 2.0;
+    let cx = r.x + r.w * 0.5;
+
+    // Exact `dash/Media.qml`: CoverArt circular thumbnail + 180° arc around top (`startAngle: -180`, `sweepAngle: 180`)
+    let disc_r = (inner_w * 0.39).clamp(44.0, 62.0);
+    let disc_cy = r.y + pad + disc_r + 10.0;
+    let stroke = dashboard::MEDIA_PROGRESS_THICKNESS;
+    let cover_diameter = (disc_r - stroke - 3.0) * 2.0;
+
+    if let Some(cover) = assets.cover_image() {
+        canvas.draw_masked_image(&cover, cx, disc_cy, cover_diameter, None, opacity);
+    } else {
+        canvas.draw_circle(cx, disc_cy, cover_diameter * 0.5, palette.primary_container, opacity);
+        draw_icon(
+            canvas,
+            Icon::MusicNote,
+            cx,
+            disc_cy,
+            disc_r * 0.62,
+            palette.on_primary_container,
+            opacity,
+            true,
+        );
+    }
+
+    let progress = sys.dash.live_media_progress();
+    canvas.draw_arc_ring(
+        cx,
+        disc_cy,
+        disc_r,
+        stroke,
+        -180.0,
+        0.0,
+        palette.surface_container_highest,
+        opacity,
+    );
+    if progress > 0.005 {
+        canvas.draw_arc_ring(
+            cx,
+            disc_cy,
+            disc_r,
+            stroke,
+            -180.0,
+            -180.0 + 180.0 * progress,
+            palette.primary,
+            opacity,
+        );
+    }
+
+    // Track title & artist
+    let text_y = disc_cy + disc_r + spacing::LARGE;
+    fonts.draw_text(
+        canvas,
+        &sys.dash.media_title,
+        r.x + pad,
+        text_y,
+        inner_w,
+        22.0,
+        font_size::LARGER,
+        true,
+        palette.on_surface,
+        opacity,
+        0.5,
+    );
+    fonts.draw_text(
+        canvas,
+        &sys.dash.media_artist,
+        r.x + pad,
+        text_y + 22.0,
+        inner_w,
+        18.0,
+        font_size::SMALLER,
+        false,
+        palette.on_surface_variant,
+        opacity,
+        0.5,
+    );
+
+    // Transport buttons row: Prev | Play/Pause | Next
+    let ctrl_y = r.y + r.h - pad - 44.0;
+    let play_size = 44.0;
+    let side_size = 34.0;
+
+    let play_rect = Rect {
+        x: cx - play_size * 0.5,
+        y: ctrl_y,
+        w: play_size,
+        h: play_size,
+    };
+    let prev_rect = Rect {
+        x: play_rect.x - spacing::SMALL - side_size,
+        y: ctrl_y + (play_size - side_size) * 0.5,
+        w: side_size,
+        h: side_size,
+    };
+    let next_rect = Rect {
+        x: play_rect.x + play_size + spacing::SMALL,
+        y: ctrl_y + (play_size - side_size) * 0.5,
+        w: side_size,
+        h: side_size,
+    };
+
+    register_hit(island, InteractiveId::MediaPrev, prev_rect, side_size * 0.5);
+    register_hit(island, InteractiveId::MediaPlayPause, play_rect, play_size * 0.5);
+    register_hit(island, InteractiveId::MediaNext, next_rect, side_size * 0.5);
+
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+    draw_sdf_rect(
+        canvas,
+        prev_rect.x,
+        prev_rect.y,
+        prev_rect.w,
+        prev_rect.h,
+        [side_size * 0.5; 4],
+        palette.surface_container_high,
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_state_layer_hover(canvas, island, InteractiveId::MediaPrev, prev_rect, side_size * 0.5, palette.on_surface, opacity);
+    draw_icon(canvas, Icon::SkipPrev, prev_rect.x + side_size * 0.5, prev_rect.y + side_size * 0.5, 16.0, palette.on_surface, opacity, true);
+
+    draw_sdf_rect(
+        canvas,
+        play_rect.x,
+        play_rect.y,
+        play_rect.w,
+        play_rect.h,
+        [play_size * 0.5; 4],
+        palette.primary,
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_state_layer_hover(canvas, island, InteractiveId::MediaPlayPause, play_rect, play_size * 0.5, palette.on_primary, opacity);
+    draw_icon(
+        canvas,
+        if sys.dash.media_playing { Icon::Pause } else { Icon::Play },
+        play_rect.x + play_size * 0.5,
+        play_rect.y + play_size * 0.5,
+        20.0,
+        palette.on_primary,
+        opacity,
+        true,
+    );
+
+    draw_sdf_rect(
+        canvas,
+        next_rect.x,
+        next_rect.y,
+        next_rect.w,
+        next_rect.h,
+        [side_size * 0.5; 4],
+        palette.surface_container_high,
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_state_layer_hover(canvas, island, InteractiveId::MediaNext, next_rect, side_size * 0.5, palette.on_surface, opacity);
+    draw_icon(canvas, Icon::SkipNext, next_rect.x + side_size * 0.5, next_rect.y + side_size * 0.5, 16.0, palette.on_surface, opacity, true);
+}
+
+// =============================================================================
+// Exact Port of `Toggles.qml`, `IdleInhibit.qml`, `Record.qml` & Sliders
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn draw_utilities_tab(
+    canvas: &mut Canvas<'_>,
+    logical_w: f32,
+    island: &mut IslandState,
+    palette: &Palette,
+    cfg: &Config,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    opacity: f32,
+) {
+    let content = island.content_rect(logical_w, cfg);
+    let gap = spacing::MEDIUM;
+    let card_bg = palette.surface_container;
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+
+    let left_w = (content.w - gap) * 0.52;
+    let right_w = content.w - left_w - gap;
+    let right_x = content.x + left_w + gap;
+
+    // -------------------------------------------------------------------------
+    // Left Top: Quick Toggles Card (`Toggles.qml`)
+    // -------------------------------------------------------------------------
+    let toggles_h = 114.0;
+    let toggles_rect = Rect {
+        x: content.x,
+        y: content.y,
+        w: left_w,
+        h: toggles_h,
+    };
+    draw_sdf_rect(
+        canvas,
+        toggles_rect.x,
+        toggles_rect.y,
+        toggles_rect.w,
+        toggles_rect.h,
+        [rounding::LARGE; 4],
+        card_bg,
+        transparent,
+        0.0,
+        opacity,
+    );
+    fonts.draw_text(
+        canvas,
+        "Quick toggles",
+        toggles_rect.x + padding::LARGE,
+        toggles_rect.y + padding::MEDIUM,
+        toggles_rect.w - padding::LARGE * 2.0,
+        20.0,
+        font_size::NORMAL,
+        true,
+        palette.on_surface,
+        opacity,
+        0.0,
+    );
+
+    let toggle_items = [
+        (InteractiveId::ToggleWifi, Icon::Wifi, sys.utils.wifi_enabled),
+        (InteractiveId::ToggleBluetooth, Icon::Bluetooth, sys.utils.bluetooth_enabled),
+        (
+            InteractiveId::ToggleMic,
+            if sys.utils.mic_muted { Icon::MicOff } else { Icon::Mic },
+            !sys.utils.mic_muted,
+        ),
+        (InteractiveId::ToggleGameMode, Icon::Gamepad, sys.utils.game_mode),
+        (InteractiveId::ToggleDnd, Icon::Dnd, sys.utils.dnd),
+    ];
+
+    let row_y = toggles_rect.y + 42.0;
+    let row_h = 54.0;
+    let btn_gap = spacing::SMALL;
+    let btn_w = ((toggles_rect.w - padding::LARGE * 2.0 - btn_gap * (toggle_items.len() as f32 - 1.0))
+        / toggle_items.len() as f32)
+        .max(36.0);
+
+    for (i, (id, icon, active)) in toggle_items.iter().enumerate() {
+        let bx = toggles_rect.x + padding::LARGE + (btn_w + btn_gap) * i as f32;
+        let br = Rect {
+            x: bx,
+            y: row_y,
+            w: btn_w,
+            h: row_h,
+        };
+        let rad = if *active {
+            row_h * 0.5
+        } else {
+            rounding::LARGE_INCREASED
+        };
+        register_hit(island, *id, br, rad);
+
+        let bg = if *active {
+            palette.primary
+        } else {
+            palette.surface_container_highest
+        };
+        let fg = if *active {
+            palette.on_primary
+        } else {
+            palette.on_surface_variant
+        };
+        draw_sdf_rect(canvas, br.x, br.y, br.w, br.h, [rad; 4], bg, transparent, 0.0, opacity);
+        draw_state_layer_hover(canvas, island, *id, br, rad, fg, opacity);
+        draw_icon(canvas, *icon, br.x + br.w * 0.5, br.y + br.h * 0.5, 20.0, fg, opacity, *active);
+    }
+
+    // -------------------------------------------------------------------------
+    // Left Bottom: Audio & Brightness Sliders (`FilledSlider.qml`)
+    // -------------------------------------------------------------------------
+    let sliders_y = content.y + toggles_h + gap;
+    let sliders_h = content.h - toggles_h - gap;
+    let sliders_rect = Rect {
+        x: content.x,
+        y: sliders_y,
+        w: left_w,
+        h: sliders_h,
+    };
+    draw_sdf_rect(
+        canvas,
+        sliders_rect.x,
+        sliders_rect.y,
+        sliders_rect.w,
+        sliders_rect.h,
+        [rounding::LARGE; 4],
+        card_bg,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    let bar_h = 46.0;
+    let bar_w = sliders_rect.w - padding::LARGE * 2.0;
+    let bar_x = sliders_rect.x + padding::LARGE;
+    let total_bars_h = bar_h * 2.0 + spacing::MEDIUM;
+    let bar1_y = sliders_rect.y + (sliders_rect.h - total_bars_h) * 0.5;
+    let bar2_y = bar1_y + bar_h + spacing::MEDIUM;
+
+    // Volume FilledSlider
+    let vol_rect = Rect {
+        x: bar_x,
+        y: bar1_y,
+        w: bar_w,
+        h: bar_h,
+    };
+    register_hit(island, InteractiveId::SliderVolume, vol_rect, bar_h * 0.5);
+    draw_filled_slider(
+        canvas,
+        vol_rect,
+        if sys.utils.volume_muted { 0.0 } else { sys.utils.volume_pct },
+        Icon::VolumeUp,
+        &format!(
+            "{}%",
+            if sys.utils.volume_muted {
+                0
+            } else {
+                (sys.utils.volume_pct * 100.0).round() as u32
+            }
+        ),
+        palette,
+        fonts,
+        opacity,
+    );
+
+    // Brightness FilledSlider
+    let bri_rect = Rect {
+        x: bar_x,
+        y: bar2_y,
+        w: bar_w,
+        h: bar_h,
+    };
+    register_hit(island, InteractiveId::SliderBrightness, bri_rect, bar_h * 0.5);
+    draw_filled_slider(
+        canvas,
+        bri_rect,
+        sys.utils.brightness_pct,
+        Icon::Brightness,
+        &format!("{}%", (sys.utils.brightness_pct * 100.0).round() as u32),
+        palette,
+        fonts,
+        opacity,
+    );
+
+    // -------------------------------------------------------------------------
+    // Right Top: Keep Awake (`IdleInhibit.qml`)
+    // -------------------------------------------------------------------------
+    let idle_h = if sys.utils.idle_inhibit { 126.0 } else { 90.0 };
+    let idle_rect = Rect {
+        x: right_x,
+        y: content.y,
+        w: right_w,
+        h: idle_h,
+    };
+    register_hit(island, InteractiveId::ToggleIdleInhibit, idle_rect, rounding::LARGE);
+    draw_sdf_rect(
+        canvas,
+        idle_rect.x,
+        idle_rect.y,
+        idle_rect.w,
+        idle_rect.h,
+        [rounding::LARGE; 4],
+        card_bg,
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_state_layer_hover(canvas, island, InteractiveId::ToggleIdleInhibit, idle_rect, rounding::LARGE, palette.on_surface, opacity);
+
+    let icon_badge = 42.0;
+    let badge_x = idle_rect.x + padding::LARGE;
+    let badge_y = idle_rect.y + padding::LARGE;
+    draw_sdf_rect(
+        canvas,
+        badge_x,
+        badge_y,
+        icon_badge,
+        icon_badge,
+        [icon_badge * 0.5; 4],
+        if sys.utils.idle_inhibit {
+            palette.secondary
+        } else {
+            palette.secondary_container
+        },
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_icon(
+        canvas,
+        Icon::Coffee,
+        badge_x + icon_badge * 0.5,
+        badge_y + icon_badge * 0.5,
+        20.0,
+        if sys.utils.idle_inhibit {
+            palette.surface
+        } else {
+            palette.on_primary_container
+        },
+        opacity,
+        false,
+    );
+
+    let sw_w = 50.0;
+    let sw_h = 28.0;
+    let sw_x = idle_rect.x + idle_rect.w - padding::LARGE - sw_w;
+    let sw_y = badge_y + (icon_badge - sw_h) * 0.5;
+    let text_x = badge_x + icon_badge + spacing::MEDIUM;
+    let text_w = (sw_x - text_x - spacing::SMALL).max(60.0);
+
+    fonts.draw_text(
+        canvas,
+        "Keep awake",
+        text_x,
+        badge_y + 2.0,
+        text_w,
+        20.0,
+        font_size::NORMAL,
+        true,
+        palette.on_surface,
+        opacity,
+        0.0,
+    );
+    fonts.draw_text(
+        canvas,
+        if sys.utils.idle_inhibit {
+            "Preventing sleep mode"
+        } else {
+            "Normal power management"
+        },
+        text_x,
+        badge_y + 22.0,
+        text_w,
+        18.0,
+        font_size::SMALLER,
+        false,
+        palette.on_surface_variant,
+        opacity,
+        0.0,
+    );
+
+    // StyledSwitch (`IdleInhibit.qml`)
+    draw_sdf_rect(
+        canvas,
+        sw_x,
+        sw_y,
+        sw_w,
+        sw_h,
+        [sw_h * 0.5; 4],
+        if sys.utils.idle_inhibit {
+            palette.primary
+        } else {
+            palette.surface_container_highest
+        },
+        palette.outline,
+        if sys.utils.idle_inhibit { 0.0 } else { 1.5 },
+        opacity,
+    );
+    let thumb_r = if sys.utils.idle_inhibit { 10.0 } else { 8.0 };
+    let thumb_cx = if sys.utils.idle_inhibit {
+        sw_x + sw_w - 14.0
+    } else {
+        sw_x + 14.0
+    };
+    draw_sdf_rect(
+        canvas,
+        thumb_cx - thumb_r,
+        sw_y + sw_h * 0.5 - thumb_r,
+        thumb_r * 2.0,
+        thumb_r * 2.0,
+        [thumb_r; 4],
+        if sys.utils.idle_inhibit {
+            palette.on_primary
+        } else {
+            palette.outline
+        },
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    if let Some(since) = &sys.utils.idle_since {
+        let chip_txt = format!("Active since {since}");
+        let chip_w = fonts.measure_width(&chip_txt, font_size::SMALL, true) + padding::MEDIUM * 2.0;
+        let chip_h = 24.0;
+        let chip_y = idle_rect.y + idle_rect.h - padding::LARGE - chip_h;
+        draw_sdf_rect(
+            canvas,
+            badge_x,
+            chip_y,
+            chip_w,
+            chip_h,
+            [chip_h * 0.5; 4],
+            palette.primary,
+            transparent,
+            0.0,
+            opacity,
+        );
+        fonts.draw_text(
+            canvas,
+            &chip_txt,
+            badge_x,
+            chip_y,
+            chip_w,
+            chip_h,
+            font_size::SMALL,
+            true,
+            palette.on_primary,
+            opacity,
+            0.5,
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Right Bottom: Screen Recorder (`Record.qml`)
+    // -------------------------------------------------------------------------
+    let rec_y = content.y + idle_h + gap;
+    let rec_h = content.h - idle_h - gap;
+    let rec_rect = Rect {
+        x: right_x,
+        y: rec_y,
+        w: right_w,
+        h: rec_h,
+    };
+    draw_sdf_rect(
+        canvas,
+        rec_rect.x,
+        rec_rect.y,
+        rec_rect.w,
+        rec_rect.h,
+        [rounding::LARGE; 4],
+        card_bg,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    let r_badge_x = rec_rect.x + padding::LARGE;
+    let r_badge_y = rec_rect.y + padding::LARGE;
+    draw_sdf_rect(
+        canvas,
+        r_badge_x,
+        r_badge_y,
+        icon_badge,
+        icon_badge,
+        [icon_badge * 0.5; 4],
+        if sys.utils.recording {
+            palette.secondary
+        } else {
+            palette.secondary_container
+        },
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_icon(
+        canvas,
+        Icon::ScreenRecord,
+        r_badge_x + icon_badge * 0.5,
+        r_badge_y + icon_badge * 0.5,
+        20.0,
+        if sys.utils.recording {
+            palette.surface
+        } else {
+            palette.on_primary_container
+        },
+        opacity,
+        false,
+    );
+
+    let start_btn_w = 88.0;
+    let start_btn_h = 36.0;
+    let start_rect = Rect {
+        x: rec_rect.x + rec_rect.w - padding::LARGE - start_btn_w,
+        y: r_badge_y + (icon_badge - start_btn_h) * 0.5,
+        w: start_btn_w,
+        h: start_btn_h,
+    };
+    register_hit(island, InteractiveId::ToggleRecord, start_rect, start_btn_h * 0.5);
+
+    let r_text_x = r_badge_x + icon_badge + spacing::MEDIUM;
+    let r_text_w = (start_rect.x - r_text_x - spacing::SMALL).max(60.0);
+    fonts.draw_text(
+        canvas,
+        "Screen recorder",
+        r_text_x,
+        r_badge_y + 2.0,
+        r_text_w,
+        20.0,
+        font_size::NORMAL,
+        true,
+        palette.on_surface,
+        opacity,
+        0.0,
+    );
+    let rec_sub = if let Some(started) = sys.utils.record_started {
+        let secs = started.elapsed().as_secs();
+        format!("Recording {:02}:{:02}", secs / 60, secs % 60)
+    } else {
+        sys.utils.record_status.clone()
+    };
+    let rec_sub_col = if sys.utils.recorder_backend == crate::system::RecorderBackend::None {
+        palette.error
+    } else {
+        palette.on_surface_variant
+    };
+    fonts.draw_text(
+        canvas,
+        &rec_sub,
+        r_text_x,
+        r_badge_y + 22.0,
+        r_text_w,
+        18.0,
+        font_size::SMALLER,
+        false,
+        rec_sub_col,
+        opacity,
+        0.0,
+    );
+
+    draw_sdf_rect(
+        canvas,
+        start_rect.x,
+        start_rect.y,
+        start_rect.w,
+        start_rect.h,
+        [start_btn_h * 0.5; 4],
+        if sys.utils.recording {
+            palette.error
+        } else {
+            palette.primary
+        },
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_state_layer_hover(canvas, island, InteractiveId::ToggleRecord, start_rect, start_btn_h * 0.5, palette.on_primary, opacity);
+    fonts.draw_text(
+        canvas,
+        if sys.utils.recording { "Stop" } else { "Start" },
+        start_rect.x,
+        start_rect.y,
+        start_rect.w,
+        start_rect.h,
+        font_size::NORMAL,
+        true,
+        if sys.utils.recording {
+            palette.surface
+        } else {
+            palette.on_primary
+        },
+        opacity,
+        0.5,
+    );
+
+    // Bottom mode chips: Region | Audio (or live REC badge while recording)
+    let chips_y = rec_rect.y + rec_rect.h - padding::LARGE - 28.0;
+    if sys.utils.recording {
+        draw_sdf_rect(
+            canvas,
+            r_badge_x,
+            chips_y,
+            56.0,
+            26.0,
+            [13.0; 4],
+            palette.error,
+            transparent,
+            0.0,
+            opacity,
+        );
+        fonts.draw_text(
+            canvas,
+            "REC",
+            r_badge_x,
+            chips_y,
+            56.0,
+            26.0,
+            font_size::SMALL,
+            true,
+            palette.surface,
+            opacity,
+            0.5,
+        );
+    } else {
+        let reg_rect = Rect {
+            x: r_badge_x,
+            y: chips_y,
+            w: 84.0,
+            h: 28.0,
+        };
+        let aud_rect = Rect {
+            x: r_badge_x + 84.0 + spacing::SMALL,
+            y: chips_y,
+            w: 84.0,
+            h: 28.0,
+        };
+        register_hit(island, InteractiveId::ToggleRecordRegion, reg_rect, 14.0);
+        register_hit(island, InteractiveId::ToggleRecordAudio, aud_rect, 14.0);
+
+        for (id, rect, label, active) in [
+            (InteractiveId::ToggleRecordRegion, reg_rect, "Region", sys.utils.record_region),
+            (InteractiveId::ToggleRecordAudio, aud_rect, "Audio", sys.utils.record_audio),
+        ] {
+            draw_sdf_rect(
+                canvas,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                [14.0; 4],
+                if active {
+                    palette.secondary_container
+                } else {
+                    palette.surface_container_highest
+                },
+                transparent,
+                0.0,
+                opacity,
+            );
+            draw_state_layer_hover(canvas, island, id, rect, 14.0, palette.on_surface, opacity);
+            fonts.draw_text(
+                canvas,
+                label,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                font_size::SMALLER,
+                active,
+                if active {
+                    palette.on_primary_container
+                } else {
+                    palette.on_surface_variant
+                },
+                opacity,
+                0.5,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_filled_slider(
+    canvas: &mut Canvas<'_>,
+    r: Rect,
+    value: f32,
+    icon: Icon,
+    pct_label: &str,
+    palette: &Palette,
+    fonts: &mut FontEngine,
+    opacity: f32,
+) {
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+    let rad = r.h * 0.5;
+    draw_sdf_rect(
+        canvas,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        [rad; 4],
+        palette.surface_container_highest,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    let fill_w = (r.w * value.clamp(0.0, 1.0)).max(r.h);
+    draw_sdf_rect(
+        canvas,
+        r.x,
+        r.y,
+        fill_w.min(r.w),
+        r.h,
+        [rad; 4],
+        palette.primary,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    draw_icon(
+        canvas,
+        icon,
+        r.x + r.h * 0.5,
+        r.y + r.h * 0.5,
+        18.0,
+        palette.on_primary,
+        opacity,
+        false,
+    );
+
+    let label_col = if value > 0.82 {
+        palette.on_primary
+    } else {
+        palette.on_surface
+    };
+    fonts.draw_text(
+        canvas,
+        pct_label,
+        r.x,
+        r.y,
+        r.w - 16.0,
+        r.h,
+        font_size::SMALLER,
+        true,
+        label_col,
+        opacity,
+        1.0,
+    );
+}
+
+// =============================================================================
+// Phase 4: Exact Port of `Media.qml` (BackgroundShapes + CoverVisualiser + Details + LyricList)
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn draw_media_tab(
+    canvas: &mut Canvas<'_>,
+    logical_w: f32,
+    island: &mut IslandState,
+    palette: &Palette,
+    cfg: &Config,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    assets: &MediaAssets,
+    cava: &mut CavaEngine,
+    lyrics: &LyricsProvider,
+    opacity: f32,
+    elapsed_sec: f32,
+) {
+    let content = island.content_rect(logical_w, cfg);
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+
+    // 1. Subtle drifting `BackgroundShapes.qml` behind the Media tab
+    let drift_t = if sys.dash.media_playing { elapsed_sec } else { 0.0 };
+    let bg_shapes = [
+        (0.08, 0.22, 74.0, M3ShapeKind::Cookie7Sided, palette.primary_container, 0.16, 4.5, 2.2),
+        (0.30, 0.80, 92.0, M3ShapeKind::Sunny, palette.secondary_container, 0.13, -3.2, -2.0),
+        (0.56, 0.18, 66.0, M3ShapeKind::Gem, palette.primary_container, 0.12, 2.8, 3.1),
+        (0.84, 0.72, 108.0, M3ShapeKind::ClamShell, palette.secondary_container, 0.12, -4.0, 1.8),
+        (0.45, 0.50, 56.0, M3ShapeKind::SoftBurst, palette.outline_variant, 0.10, 3.6, -2.6),
+    ];
+    for &(fx, fy, sz, kind, col, alpha, vx, vy) in &bg_shapes {
+        let sx = content.x + ((fx * content.w + vx * drift_t).rem_euclid(content.w));
+        let sy = content.y + ((fy * content.h + vy * drift_t).rem_euclid(content.h));
+        draw_m3_shape(canvas, kind, sx, sy, sz, col, opacity * alpha);
+    }
+
+    // 2. Left Section: `CoverVisualiser.qml` (48 radial Cava bars + Cookie9Sided CoverArt)
+    let vis_w = 278.0_f32;
+    let vis_cx = content.x + vis_w * 0.5;
+    let vis_cy = content.y + content.h * 0.5;
+    let cover_size = 182.0_f32.min(content.h - 56.0);
+    let cover_r = cover_size * 0.5;
+    let max_mag = ((vis_w - cover_size) * 0.5 - 12.0).max(24.0);
+
+    let bars = cava.sample_bars();
+    let bar_stroke = 4.2_f32;
+    let bar_gap = 6.0_f32;
+
+    for (i, &mag) in bars.iter().enumerate() {
+        let angle =
+            (i as f32) * std::f32::consts::TAU / (CAVA_BARS as f32) - std::f32::consts::FRAC_PI_2;
+        let base_dist = M3ShapeKind::Cookie9Sided.radius_at_angle(angle, cover_r) + bar_gap;
+        let v = mag.clamp(0.03, 1.0);
+        let end_dist = base_dist + v * max_mag;
+        let (sin_a, cos_a) = angle.sin_cos();
+
+        let x0 = vis_cx + base_dist * cos_a;
+        let y0 = vis_cy + base_dist * sin_a;
+        let x1 = vis_cx + end_dist * cos_a;
+        let y1 = vis_cy + end_dist * sin_a;
+
+        let bar_col = palette
+            .primary
+            .lerp(palette.tertiary, (v * 0.45).clamp(0.0, 0.45));
+        canvas.draw_line(
+            x0,
+            y0,
+            x1,
+            y1,
+            bar_stroke,
+            bar_col,
+            opacity * (0.55 + 0.45 * v),
+        );
+    }
+
+    if let Some(cover) = assets.cover_image() {
+        canvas.draw_masked_image(
+            &cover,
+            vis_cx,
+            vis_cy,
+            cover_size,
+            Some(M3ShapeKind::Cookie9Sided),
+            opacity,
+        );
+    } else {
+        draw_m3_shape(
+            canvas,
+            M3ShapeKind::Cookie9Sided,
+            vis_cx,
+            vis_cy,
+            cover_size,
+            palette.primary_container,
+            opacity,
+        );
+        draw_icon(
+            canvas,
+            Icon::QueueMusic,
+            vis_cx,
+            vis_cy,
+            56.0,
+            palette.on_primary_container,
+            opacity,
+            true,
+        );
+    }
+
+    // 3. Center Section: `Details.qml` (Title, Artist, Album, Wavy Seekbar, Transport Controls)
+    let gap = spacing::LARGE;
+    let details_x = content.x + vis_w + gap;
+    let details_w = 264.0_f32;
+
+    // Clickable MPRIS Source Selector pill (`Source: Spotify` / `Auto`)
+    let src_label = format!("Source: {}", sys.dash.mpris_badge_label(&cfg.media.preferred_player));
+    let src_w = (fonts.measure_width(&src_label, 11.0, true) + 34.0).clamp(108.0, details_w);
+    let src_r = Rect {
+        x: details_x,
+        y: content.y + 8.0,
+        w: src_w,
+        h: 24.0,
+    };
+    register_hit(island, InteractiveId::CycleMprisSource, src_r, 12.0);
+    draw_sdf_rect(
+        canvas,
+        src_r.x,
+        src_r.y,
+        src_r.w,
+        src_r.h,
+        [12.0; 4],
+        palette.surface_container_high,
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_state_layer_hover(canvas, island, InteractiveId::CycleMprisSource, src_r, 12.0, palette.primary, opacity);
+    draw_icon(canvas, Icon::MusicNote, src_r.x + 13.0, src_r.y + 12.0, 12.0, palette.primary, opacity, true);
+    fonts.draw_text(
+        canvas,
+        &src_label,
+        src_r.x + 24.0,
+        src_r.y,
+        src_r.w - 30.0,
+        src_r.h,
+        11.0,
+        true,
+        palette.on_surface_variant,
+        opacity,
+        0.0,
+    );
+
+    let mut y = content.y + 42.0;
+
+    fonts.draw_text(
+        canvas,
+        &sys.dash.media_title,
+        details_x,
+        y,
+        details_w,
+        28.0,
+        20.0,
+        true,
+        palette.on_surface,
+        opacity,
+        0.0,
+    );
+    y += 30.0;
+
+    fonts.draw_text(
+        canvas,
+        &sys.dash.media_artist,
+        details_x,
+        y,
+        details_w,
+        22.0,
+        font_size::LARGER,
+        false,
+        palette.on_surface_variant,
+        opacity,
+        0.0,
+    );
+    y += 24.0;
+
+    let album_label = if sys.dash.media_album.is_empty() {
+        "Local / MPRIS Player"
+    } else {
+        &sys.dash.media_album
+    };
+    fonts.draw_text(
+        canvas,
+        album_label,
+        details_x,
+        y,
+        details_w,
+        20.0,
+        font_size::NORMAL,
+        false,
+        palette.secondary,
+        opacity,
+        0.0,
+    );
+
+    let seek_y = content.y + content.h * 0.56;
+    let time_w = 38.0;
+    let slider_x = details_x + time_w + 6.0;
+    let slider_w = (details_w - (time_w + 6.0) * 2.0).max(80.0);
+    let pos_sec = sys.dash.live_media_pos_sec();
+    let pos_ms = (pos_sec * 1000.0).round() as i64;
+    let len_sec = sys.dash.media_len_sec;
+    let progress = sys.dash.live_media_progress();
+
+    fonts.draw_text(
+        canvas,
+        &format_mmss(pos_sec),
+        details_x,
+        seek_y - 10.0,
+        time_w,
+        20.0,
+        font_size::SMALL,
+        false,
+        palette.on_surface_variant,
+        opacity,
+        0.5,
+    );
+    fonts.draw_text(
+        canvas,
+        &format_mmss(len_sec),
+        slider_x + slider_w + 6.0,
+        seek_y - 10.0,
+        time_w,
+        20.0,
+        font_size::SMALL,
+        false,
+        palette.on_surface_variant,
+        opacity,
+        0.5,
+    );
+
+    let seek_hit = Rect {
+        x: slider_x,
+        y: seek_y - 14.0,
+        w: slider_w,
+        h: 28.0,
+    };
+    register_hit(island, InteractiveId::SliderMediaSeek, seek_hit, 14.0);
+
+    let knob_x = slider_x + slider_w * progress;
+    draw_sdf_rect(
+        canvas,
+        knob_x + 4.0,
+        seek_y - 2.0,
+        (slider_x + slider_w - knob_x - 4.0).max(0.0),
+        4.0,
+        [2.0; 4],
+        palette.surface_container_highest,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    let wave_amp = if sys.dash.media_playing { 3.2 } else { 0.0 };
+    let wave_phase = if sys.dash.media_playing {
+        elapsed_sec * 4.5
+    } else {
+        0.0
+    };
+    canvas.draw_wavy_line(
+        slider_x,
+        seek_y,
+        (knob_x - slider_x).max(0.0),
+        3.6,
+        wave_amp,
+        22.0,
+        wave_phase,
+        palette.primary,
+        opacity,
+    );
+
+    draw_sdf_rect(
+        canvas,
+        knob_x - 2.5,
+        seek_y - 10.0,
+        5.0,
+        20.0,
+        [2.5; 4],
+        palette.primary,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    let ctrl_y = content.y + content.h - 76.0;
+    let play_w = 88.0;
+    let play_h = 48.0;
+    let side_s = 44.0;
+    let ctrl_cx = details_x + details_w * 0.5;
+
+    let play_r = Rect {
+        x: ctrl_cx - play_w * 0.5,
+        y: ctrl_y,
+        w: play_w,
+        h: play_h,
+    };
+    let prev_r = Rect {
+        x: play_r.x - spacing::MEDIUM - side_s,
+        y: ctrl_y + (play_h - side_s) * 0.5,
+        w: side_s,
+        h: side_s,
+    };
+    let next_r = Rect {
+        x: play_r.x + play_w + spacing::MEDIUM,
+        y: ctrl_y + (play_h - side_s) * 0.5,
+        w: side_s,
+        h: side_s,
+    };
+
+    register_hit(island, InteractiveId::MediaPrev, prev_r, side_s * 0.5);
+    register_hit(island, InteractiveId::MediaPlayPause, play_r, play_h * 0.5);
+    register_hit(island, InteractiveId::MediaNext, next_r, side_s * 0.5);
+
+    draw_sdf_rect(
+        canvas,
+        prev_r.x,
+        prev_r.y,
+        prev_r.w,
+        prev_r.h,
+        [side_s * 0.5; 4],
+        palette.surface_container_high,
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_state_layer_hover(
+        canvas,
+        island,
+        InteractiveId::MediaPrev,
+        prev_r,
+        side_s * 0.5,
+        palette.on_surface,
+        opacity,
+    );
+    draw_icon(
+        canvas,
+        Icon::SkipPrev,
+        prev_r.x + side_s * 0.5,
+        prev_r.y + side_s * 0.5,
+        18.0,
+        palette.on_surface,
+        opacity,
+        true,
+    );
+
+    draw_sdf_rect(
+        canvas,
+        play_r.x,
+        play_r.y,
+        play_r.w,
+        play_r.h,
+        [play_h * 0.5; 4],
+        palette.primary,
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_state_layer_hover(
+        canvas,
+        island,
+        InteractiveId::MediaPlayPause,
+        play_r,
+        play_h * 0.5,
+        palette.on_primary,
+        opacity,
+    );
+    draw_icon(
+        canvas,
+        if sys.dash.media_playing {
+            Icon::Pause
+        } else {
+            Icon::Play
+        },
+        play_r.x + play_w * 0.5,
+        play_r.y + play_h * 0.5,
+        22.0,
+        palette.on_primary,
+        opacity,
+        true,
+    );
+
+    draw_sdf_rect(
+        canvas,
+        next_r.x,
+        next_r.y,
+        next_r.w,
+        next_r.h,
+        [side_s * 0.5; 4],
+        palette.surface_container_high,
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_state_layer_hover(
+        canvas,
+        island,
+        InteractiveId::MediaNext,
+        next_r,
+        side_s * 0.5,
+        palette.on_surface,
+        opacity,
+    );
+    draw_icon(
+        canvas,
+        Icon::SkipNext,
+        next_r.x + side_s * 0.5,
+        next_r.y + side_s * 0.5,
+        18.0,
+        palette.on_surface,
+        opacity,
+        true,
+    );
+
+    // 4. Right Section: Multi-Line Word-Wrapped Character-Synced Glowing Lyrics Stage!
+    let lyrics_x = details_x + details_w + gap;
+    let lyrics_w = (content.x + content.w - lyrics_x).max(260.0);
+    let lyrics_rect = Rect {
+        x: lyrics_x,
+        y: content.y + 2.0,
+        w: lyrics_w,
+        h: content.h - 4.0,
+    };
+
+    draw_glowing_lyrics_stage(
+        canvas,
+        island,
+        lyrics_rect,
+        palette,
+        fonts,
+        lyrics,
+        pos_ms,
+        progress,
+        opacity,
+        elapsed_sec,
+    );
+}
+
+/// A single word-wrapped visual row inside a `LyricLine`, preserving syllable index mapping
+/// so long lyrics wrap naturally onto 2–3 lines with ZERO `…` ellipsis truncation!
+struct WrappedRun {
+    syl_idx: Option<usize>,
+    is_background: bool,
+    text: String,
+}
+
+struct WrappedRow {
+    runs: Vec<WrappedRun>,
+}
+
+fn wrap_lyric_line(
+    line: &LyricLine,
+    fonts: &mut FontEngine,
+    max_w: f32,
+    size_px: f32,
+    bold: bool,
+) -> Vec<WrappedRow> {
+    // Group syllables into word tokens (breaking only on whitespace unless a single word > max_w)
+    let mut words: Vec<Vec<WrappedRun>> = Vec::new();
+    let mut cur_word: Vec<WrappedRun> = Vec::new();
+
+    if !line.syllables.is_empty() {
+        for (idx, syl) in line.syllables.iter().enumerate() {
+            let mut piece = String::new();
+            for ch in syl.text.chars() {
+                piece.push(ch);
+                if ch.is_whitespace() {
+                    cur_word.push(WrappedRun {
+                        syl_idx: Some(idx),
+                        is_background: syl.is_background,
+                        text: std::mem::take(&mut piece),
+                    });
+                    words.push(std::mem::take(&mut cur_word));
+                }
+            }
+            if !piece.is_empty() {
+                cur_word.push(WrappedRun {
+                    syl_idx: Some(idx),
+                    is_background: syl.is_background,
+                    text: piece,
+                });
+            }
+        }
+        if !cur_word.is_empty() {
+            words.push(cur_word);
+        }
+    } else {
+        for token in line.text.split_inclusive(char::is_whitespace) {
+            words.push(vec![WrappedRun {
+                syl_idx: None,
+                is_background: false,
+                text: token.to_string(),
+            }]);
+        }
+    }
+
+    if words.is_empty() {
+        return vec![WrappedRow {
+            runs: vec![WrappedRun {
+                syl_idx: None,
+                is_background: false,
+                text: line.text.clone(),
+            }],
+        }];
+    }
+
+    let mut rows: Vec<WrappedRow> = Vec::new();
+    let mut cur_row: Vec<WrappedRun> = Vec::new();
+    let mut cur_w = 0.0_f32;
+
+    for word_runs in words {
+        let mut word_w = 0.0_f32;
+        for run in &word_runs {
+            let sz = if run.is_background { size_px * 0.82 } else { size_px };
+            word_w += fonts.measure_width(&run.text, sz, bold);
+        }
+
+        if cur_w > 0.0 && cur_w + word_w > max_w {
+            rows.push(WrappedRow {
+                runs: std::mem::take(&mut cur_row),
+            });
+            cur_w = 0.0;
+        }
+
+        cur_w += word_w;
+        cur_row.extend(word_runs);
+    }
+
+    if !cur_row.is_empty() {
+        rows.push(WrappedRow { runs: cur_row });
+    }
+
+    rows
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_glowing_lyrics_stage(
+    canvas: &mut Canvas<'_>,
+    island: &mut IslandState,
+    r: Rect,
+    palette: &Palette,
+    fonts: &mut FontEngine,
+    lyrics: &LyricsProvider,
+    pos_ms: i64,
+    progress: f32,
+    opacity: f32,
+    elapsed_sec: f32,
+) {
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+
+    // Rich dark glass backdrop with subtle outline
+    draw_sdf_rect(
+        canvas,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        [rounding::EXTRA_LARGE; 4],
+        palette.surface_container.with_alpha(palette.surface_container.a * 0.84),
+        palette.outline_variant.with_alpha(0.25),
+        1.0,
+        opacity,
+    );
+
+    let snap = lyrics.snapshot();
+    match snap.status {
+        LyricsStatus::Ready if !snap.lines.is_empty() => {
+            let lines = &snap.lines;
+            let active_idx = if snap.synced {
+                let mut best: Option<usize> = None;
+                for (i, line) in lines.iter().enumerate() {
+                    if line.time_ms <= pos_ms + 80 {
+                        best = Some(i);
+                    } else {
+                        break;
+                    }
+                }
+                best.unwrap_or(0)
+            } else {
+                ((progress * (lines.len().saturating_sub(1)) as f32).round() as usize)
+                    .min(lines.len() - 1)
+            };
+
+            let pad_x = 22.0_f32;
+            let inner_x = r.x + pad_x;
+            let inner_w = (r.w - pad_x * 2.0).max(120.0);
+
+            let active_font_sz = 19.0_f32;
+            let inactive_font_sz = 15.0_f32;
+            let active_row_h = 26.0_f32;
+            let inactive_row_h = 21.5_f32;
+            let line_gap = 15.0_f32;
+
+            // Pre-wrap only a generous window around active_idx for O(1) 60 FPS layout
+            let win_start = active_idx.saturating_sub(6);
+            let win_end = (active_idx + 9).min(lines.len());
+
+            let mut layouts: Vec<(usize, Vec<WrappedRow>, f32, f32)> =
+                Vec::with_capacity(win_end - win_start);
+            let mut cursor_y = 0.0_f32;
+            let mut active_center_y = 0.0_f32;
+
+            for i in win_start..win_end {
+                let is_curr = i == active_idx;
+                let sz = if is_curr {
+                    active_font_sz
+                } else {
+                    inactive_font_sz
+                };
+                let rh = if is_curr {
+                    active_row_h
+                } else {
+                    inactive_row_h
+                };
+                let rows = wrap_lyric_line(&lines[i], fonts, inner_w, sz, is_curr);
+                let block_h = (rows.len().max(1) as f32) * rh;
+                if is_curr {
+                    active_center_y = cursor_y + block_h * 0.5;
+                }
+                layouts.push((i, rows, cursor_y, block_h));
+                cursor_y += block_h + line_gap;
+            }
+
+            // Smooth exponential glide toward active line (golden ratio ~42% from top)
+            let anchor_y = r.y + r.h * 0.42;
+            let target_scroll = active_center_y - (anchor_y - r.y);
+            if !island.lyrics_scroll_initialized {
+                island.lyrics_scroll_y = target_scroll;
+                island.lyrics_scroll_initialized = true;
+            } else {
+                let diff = target_scroll - island.lyrics_scroll_y;
+                if diff.abs() > 260.0 {
+                    island.lyrics_scroll_y = target_scroll;
+                } else {
+                    island.lyrics_scroll_y += diff * 0.16;
+                }
+            }
+
+            let clip_top = r.y + 6.0;
+            let clip_bot = r.y + r.h - 24.0;
+            let fade_band = 44.0_f32;
+            let white = Rgba::new(1.0, 1.0, 1.0, 1.0);
+            let lit_core = palette.on_surface.lerp(white, 0.52);
+            let glow_tint = palette.primary.lerp(white, 0.22);
+
+            // Render every wrapped lyric line in the visible window
+            for (line_idx, rows, block_y, block_h) in &layouts {
+                let screen_y = r.y + block_y - island.lyrics_scroll_y;
+                if screen_y + block_h < clip_top - 10.0 || screen_y > clip_bot + 10.0 {
+                    continue;
+                }
+
+                let line = &lines[*line_idx];
+                let is_curr = *line_idx == active_idx;
+                let is_past = *line_idx < active_idx;
+                let sz = if is_curr {
+                    active_font_sz
+                } else {
+                    inactive_font_sz
+                };
+                let rh = if is_curr {
+                    active_row_h
+                } else {
+                    inactive_row_h
+                };
+
+                // Click any lyric line to seek directly to that timestamp!
+                if snap.synced && screen_y >= clip_top && screen_y + block_h <= clip_bot {
+                    let hit_r = Rect {
+                        x: r.x + 12.0,
+                        y: screen_y - 3.0,
+                        w: r.w - 24.0,
+                        h: block_h + 6.0,
+                    };
+                    let hit_id = InteractiveId::LyricSeekMs(line.time_ms);
+                    register_hit(island, hit_id, hit_r, 12.0);
+                    draw_state_layer_hover(
+                        canvas,
+                        island,
+                        hit_id,
+                        hit_r,
+                        12.0,
+                        palette.primary,
+                        opacity * 0.7,
+                    );
+                }
+
+                let dist = (*line_idx as isize - active_idx as isize).unsigned_abs();
+
+                for (row_i, row) in rows.iter().enumerate() {
+                    let row_top = screen_y + row_i as f32 * rh;
+                    let base_y = row_top + rh * 0.5 + sz * 0.34;
+                    let mut pen_x = inner_x;
+
+                    if is_curr && line.is_syllable_synced() {
+                        // === EXACT RUSTWAVE CHARACTER-BY-CHARACTER GLOWING SWEEP ===
+                        for run in &row.runs {
+                            let run_sz = if run.is_background { sz * 0.82 } else { sz };
+                            let prog = run
+                                .syl_idx
+                                .map(|si| line.syllable_progress(si, pos_ms))
+                                .unwrap_or(1.0);
+                            let (completed, active_ch, upcoming, frac) =
+                                split_syllable_chars(&run.text, prog);
+
+                            let bg_dim = if run.is_background { 0.76 } else { 1.0 };
+                            let base_lit_col = if run.is_background {
+                                palette.tertiary.lerp(white, 0.35)
+                            } else {
+                                lit_core
+                            };
+                            let base_glow_col = if run.is_background {
+                                palette.tertiary
+                            } else {
+                                glow_tint
+                            };
+                            let upcoming_col = palette.on_surface_variant;
+
+                            // 1. Completed characters: crisp white-tinted bold + soft halo + -1.6px lift
+                            for ch in completed.chars() {
+                                pen_x += fonts.draw_glowing_char(
+                                    canvas,
+                                    ch,
+                                    pen_x,
+                                    base_y - 1.6,
+                                    run_sz,
+                                    true,
+                                    base_lit_col,
+                                    opacity * bg_dim,
+                                    base_glow_col,
+                                    0.32 * opacity * bg_dim,
+                                    clip_top,
+                                    clip_bot,
+                                    fade_band,
+                                );
+                            }
+
+                            // 2. Active transitioning character: igniting glow peak + smooth micro-lift!
+                            if let Some(ch) = active_ch {
+                                let smooth_f = frac * frac * (3.0 - 2.0 * frac);
+                                // Color ramps: dimmed -> vivid primary -> luminous white-primary
+                                let active_col = if smooth_f < 0.5 {
+                                    upcoming_col.lerp(palette.primary, smooth_f * 2.0)
+                                } else {
+                                    palette.primary.lerp(base_lit_col, (smooth_f - 0.5) * 2.0)
+                                };
+                                let alpha = (0.42 + 0.58 * smooth_f) * opacity * bg_dim;
+                                // Bell-boosted bloom peaking brightly as the character sweeps
+                                let peak_glow = (0.35 + 0.60 * (smooth_f * std::f32::consts::PI).sin().max(smooth_f * 0.7))
+                                    * opacity
+                                    * bg_dim;
+                                let lift = -2.4 * smooth_f;
+
+                                pen_x += fonts.draw_glowing_char(
+                                    canvas,
+                                    ch,
+                                    pen_x,
+                                    base_y + lift,
+                                    run_sz,
+                                    true,
+                                    active_col,
+                                    alpha,
+                                    base_glow_col,
+                                    peak_glow,
+                                    clip_top,
+                                    clip_bot,
+                                    fade_band,
+                                );
+                            }
+
+                            // 3. Upcoming characters: soft muted translucent text resting at baseline
+                            for ch in upcoming.chars() {
+                                pen_x += fonts.draw_glowing_char(
+                                    canvas,
+                                    ch,
+                                    pen_x,
+                                    base_y,
+                                    run_sz,
+                                    true,
+                                    upcoming_col,
+                                    opacity * 0.36 * bg_dim,
+                                    transparent,
+                                    0.0,
+                                    clip_top,
+                                    clip_bot,
+                                    fade_band,
+                                );
+                            }
+                        }
+                    } else if is_curr {
+                        // === LINE-ONLY LRC FALLBACK: Full active line luminous glow ===
+                        for run in &row.runs {
+                            for ch in run.text.chars() {
+                                pen_x += fonts.draw_glowing_char(
+                                    canvas,
+                                    ch,
+                                    pen_x,
+                                    base_y - 1.5,
+                                    sz,
+                                    true,
+                                    lit_core,
+                                    opacity,
+                                    glow_tint,
+                                    0.44 * opacity,
+                                    clip_top,
+                                    clip_bot,
+                                    fade_band,
+                                );
+                            }
+                        }
+                    } else {
+                        // === PAST & UPCOMING CONTEXT LINES ===
+                        let base_alpha = if is_past {
+                            match dist {
+                                1 => 0.34,
+                                2 => 0.22,
+                                _ => 0.14,
+                            }
+                        } else {
+                            match dist {
+                                1 => 0.54,
+                                2 => 0.36,
+                                _ => 0.22,
+                            }
+                        };
+                        for run in &row.runs {
+                            for ch in run.text.chars() {
+                                pen_x += fonts.draw_glowing_char(
+                                    canvas,
+                                    ch,
+                                    pen_x,
+                                    base_y,
+                                    sz,
+                                    false,
+                                    palette.on_surface_variant,
+                                    opacity * base_alpha,
+                                    transparent,
+                                    0.0,
+                                    clip_top,
+                                    clip_bot,
+                                    fade_band,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Instrumental break pulsing dots if > 3.5s before first lyric line
+            if snap.synced && pos_ms + 3500 < lines[0].time_ms {
+                let dot_y = r.y + 22.0;
+                for k in 0..3 {
+                    let pulse = 0.35
+                        + 0.65
+                            * ((elapsed_sec * 3.2 - k as f32 * 0.7).sin() * 0.5 + 0.5);
+                    canvas.draw_circle(
+                        inner_x + 6.0 + k as f32 * 13.0,
+                        dot_y,
+                        3.2,
+                        palette.primary,
+                        opacity * pulse,
+                    );
+                }
+            }
+
+            // Subtle provider & sync mode badge in bottom-right corner
+            let mode_tag = if snap.syllable_synced {
+                format!("{} · Char Sync", snap.provider)
+            } else if snap.synced {
+                format!("{} · Line Sync", snap.provider)
+            } else {
+                snap.provider.clone()
+            };
+            fonts.draw_text(
+                canvas,
+                &mode_tag,
+                r.x + 12.0,
+                r.y + r.h - 22.0,
+                r.w - 26.0,
+                16.0,
+                10.5,
+                false,
+                palette.outline,
+                opacity * 0.72,
+                1.0,
+            );
+        }
+        LyricsStatus::Loading => {
+            // Animated breathing 3-dot loader + label
+            let cx = r.x + r.w * 0.5;
+            let cy = r.y + r.h * 0.44;
+            for k in 0..3 {
+                let pulse =
+                    0.3 + 0.7 * ((elapsed_sec * 4.0 - k as f32 * 0.8).sin() * 0.5 + 0.5);
+                canvas.draw_circle(
+                    cx + (k as f32 - 1.0) * 16.0,
+                    cy,
+                    4.0,
+                    palette.primary,
+                    opacity * pulse,
+                );
+            }
+            fonts.draw_text(
+                canvas,
+                "Syncing lyrics (BetterLyrics · LyricsPlus · LRCLIB)…",
+                r.x + 16.0,
+                cy + 16.0,
+                r.w - 32.0,
+                20.0,
+                font_size::SMALLER,
+                false,
+                palette.on_surface_variant,
+                opacity * 0.8,
+                0.5,
+            );
+        }
+        LyricsStatus::NotFound => {
+            fonts.draw_text(
+                canvas,
+                "No synced lyrics found for this track",
+                r.x + padding::LARGE,
+                r.y,
+                r.w - padding::LARGE * 2.0,
+                r.h,
+                font_size::NORMAL,
+                false,
+                palette.outline,
+                opacity * 0.8,
+                0.5,
+            );
+        }
+        _ => {
+            fonts.draw_text(
+                canvas,
+                "Play a track to see glowing synced lyrics",
+                r.x + padding::LARGE,
+                r.y,
+                r.w - padding::LARGE * 2.0,
+                r.h,
+                font_size::NORMAL,
+                false,
+                palette.outline,
+                opacity * 0.8,
+                0.5,
+            );
+        }
+    }
+}
+
+// =============================================================================
+// Phase 5: Exact Port of `Performance.qml` (HeroCard, MemoryCard, StorageCard, NetworkCard, BatteryTank)
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn draw_performance_tab(
+    canvas: &mut Canvas<'_>,
+    logical_w: f32,
+    island: &IslandState,
+    palette: &Palette,
+    cfg: &Config,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    opacity: f32,
+) {
+    let content = island.content_rect(logical_w, cfg);
+    let gap = spacing::MEDIUM;
+
+    // Right column: BatteryTank (if laptop battery present)
+    let batt_w = if sys.dash.battery_present {
+        dashboard::PERF_BATT_WIDTH
+    } else {
+        0.0
+    };
+    let main_w = if sys.dash.battery_present {
+        content.w - batt_w - gap
+    } else {
+        content.w
+    };
+
+    let top_h = 152.0;
+    let bot_h = (content.h - top_h - gap).max(160.0);
+    let bot_y = content.y + top_h + gap;
+
+    // -------------------------------------------------------------------------
+    // Top Row: CPU HeroCard + GPU HeroCard (`HeroCard.qml`)
+    // -------------------------------------------------------------------------
+    let hero_w = (main_w - gap) * 0.5;
+    let cpu_rect = Rect {
+        x: content.x,
+        y: content.y,
+        w: hero_w,
+        h: top_h,
+    };
+    let gpu_rect = Rect {
+        x: content.x + hero_w + gap,
+        y: content.y,
+        w: hero_w,
+        h: top_h,
+    };
+
+    draw_hero_card(
+        canvas,
+        cpu_rect,
+        Icon::Cpu,
+        "CPU",
+        &sys.dash.cpu_name,
+        sys.dash.cpu_pct,
+        sys.dash.cpu_temp_c,
+        palette.primary,
+        palette,
+        fonts,
+        opacity,
+    );
+    draw_hero_card(
+        canvas,
+        gpu_rect,
+        Icon::Speed,
+        "GPU",
+        &sys.dash.gpu_name,
+        sys.dash.gpu_pct,
+        sys.dash.gpu_temp_c,
+        palette.secondary,
+        palette,
+        fonts,
+        opacity,
+    );
+
+    // -------------------------------------------------------------------------
+    // Bottom Row: MemoryCard + StorageCard + NetworkCard (Sparkline Graph)
+    // -------------------------------------------------------------------------
+    let mem_w = 178.0;
+    let stor_w = 248.0;
+    let net_w = (main_w - mem_w - stor_w - gap * 2.0).max(200.0);
+
+    let mem_rect = Rect {
+        x: content.x,
+        y: bot_y,
+        w: mem_w,
+        h: bot_h,
+    };
+    let stor_rect = Rect {
+        x: content.x + mem_w + gap,
+        y: bot_y,
+        w: stor_w,
+        h: bot_h,
+    };
+    let net_rect = Rect {
+        x: content.x + mem_w + stor_w + gap * 2.0,
+        y: bot_y,
+        w: net_w,
+        h: bot_h,
+    };
+
+    draw_memory_card(canvas, mem_rect, palette, fonts, sys, opacity);
+    draw_storage_card(canvas, stor_rect, palette, fonts, sys, opacity);
+    draw_network_card(canvas, net_rect, palette, fonts, sys, opacity);
+
+    // -------------------------------------------------------------------------
+    // Far-Right Column: Liquid-Fill `BatteryTank.qml`
+    // -------------------------------------------------------------------------
+    if sys.dash.battery_present {
+        let batt_rect = Rect {
+            x: content.x + main_w + gap,
+            y: content.y,
+            w: batt_w,
+            h: content.h,
+        };
+        draw_battery_tank(canvas, batt_rect, palette, fonts, sys, opacity);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hero_card(
+    canvas: &mut Canvas<'_>,
+    r: Rect,
+    icon: Icon,
+    label: &str,
+    sub_label: &str,
+    usage: f32,
+    temp_c: f32,
+    accent: Rgba,
+    palette: &Palette,
+    fonts: &mut FontEngine,
+    opacity: f32,
+) {
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+    draw_sdf_rect(
+        canvas,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        [rounding::EXTRA_LARGE; 4],
+        palette.surface_container,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    let pad = padding::LARGE;
+
+    // Top-left circular usage progress ring + icon (`HeroCard.qml` tempProg)
+    let ring_d = 46.0;
+    let ring_cx = r.x + pad + ring_d * 0.5;
+    let ring_cy = r.y + pad + ring_d * 0.5;
+    canvas.draw_circle_ring(ring_cx, ring_cy, ring_d * 0.5 - 2.5, 4.5, palette.surface_container_highest, opacity);
+    if usage > 0.01 {
+        canvas.draw_arc_ring(
+            ring_cx,
+            ring_cy,
+            ring_d * 0.5 - 2.5,
+            4.5,
+            -90.0,
+            -90.0 + usage.clamp(0.0, 1.0) * 360.0,
+            accent,
+            opacity,
+        );
+    }
+    draw_icon(canvas, icon, ring_cx, ring_cy, 19.0, accent, opacity, false);
+
+    // Right-side MaterialShape usage badge (`HeroCard.qml` usageShape)
+    let shape_sz = 92.0;
+    let shape_cx = r.x + r.w - padding::MEDIUM - shape_sz * 0.5;
+    let shape_cy = r.y + r.h - padding::MEDIUM - shape_sz * 0.5;
+    let shape_kind = if usage >= 0.75 {
+        M3ShapeKind::SoftBurst
+    } else if usage >= 0.40 {
+        M3ShapeKind::Sunny
+    } else {
+        M3ShapeKind::Cookie7Sided
+    };
+    draw_m3_shape(
+        canvas,
+        shape_kind,
+        shape_cx,
+        shape_cy,
+        shape_sz,
+        palette.secondary_container,
+        opacity,
+    );
+    let pct_str = format!("{:.0}%", usage * 100.0);
+    fonts.draw_text(
+        canvas,
+        &pct_str,
+        shape_cx - shape_sz * 0.5,
+        shape_cy - 14.0,
+        shape_sz,
+        28.0,
+        21.0,
+        true,
+        palette.on_primary_container,
+        opacity,
+        0.5,
+    );
+
+    // Title & hardware model name
+    let text_x = r.x + pad + ring_d + spacing::MEDIUM;
+    let text_w = (shape_cx - shape_sz * 0.5 - text_x - 8.0).max(70.0);
+    fonts.draw_text(
+        canvas,
+        label,
+        text_x,
+        r.y + pad + 2.0,
+        text_w,
+        22.0,
+        font_size::LARGER,
+        true,
+        accent,
+        opacity,
+        0.0,
+    );
+    fonts.draw_text(
+        canvas,
+        sub_label,
+        text_x,
+        r.y + pad + 24.0,
+        text_w,
+        18.0,
+        font_size::SMALL,
+        false,
+        palette.on_surface_variant,
+        opacity,
+        0.0,
+    );
+
+    // Bottom-left temperature readout + StyledProgressBar
+    let bar_w = (shape_cx - shape_sz * 0.5 - (r.x + pad) - 14.0).max(90.0);
+    let bar_y = r.y + r.h - pad - 8.0;
+    let temp_col = if temp_c > 88.0 { palette.error } else { accent };
+    draw_icon(canvas, Icon::Thermometer, r.x + pad + 8.0, bar_y - 16.0, 16.0, temp_col, opacity, true);
+    let temp_txt = if temp_c > 1.0 {
+        format!("{temp_c:.0}°C")
+    } else {
+        "— °C".into()
+    };
+    fonts.draw_text(
+        canvas,
+        &temp_txt,
+        r.x + pad + 22.0,
+        bar_y - 26.0,
+        bar_w - 22.0,
+        20.0,
+        font_size::NORMAL,
+        true,
+        palette.on_surface,
+        opacity,
+        0.0,
+    );
+
+    draw_sdf_rect(canvas, r.x + pad, bar_y, bar_w, 7.0, [3.5; 4], palette.surface_container_highest, transparent, 0.0, opacity);
+    let fill_w = (bar_w * (temp_c / 100.0).clamp(0.05, 1.0)).max(7.0);
+    draw_sdf_rect(canvas, r.x + pad, bar_y, fill_w, 7.0, [3.5; 4], temp_col, transparent, 0.0, opacity);
+}
+
+fn draw_memory_card(
+    canvas: &mut Canvas<'_>,
+    r: Rect,
+    palette: &Palette,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    opacity: f32,
+) {
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+    let accent = palette.tertiary;
+    draw_sdf_rect(
+        canvas,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        [rounding::MEDIUM; 4],
+        palette.surface_container,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    let pad = padding::MEDIUM;
+    draw_icon(canvas, Icon::Memory, r.x + pad + 10.0, r.y + pad + 11.0, 16.0, accent, opacity, true);
+    fonts.draw_text(
+        canvas,
+        "Memory",
+        r.x + pad + 24.0,
+        r.y + pad,
+        r.w - pad * 2.0 - 24.0,
+        22.0,
+        font_size::LARGER,
+        true,
+        palette.on_surface,
+        opacity,
+        0.0,
+    );
+
+    // 270° CircularProgress (`MemoryCard.qml`: startAngle -225, sweepAngle 270)
+    let cx = r.x + r.w * 0.5;
+    let cy = r.y + r.h * 0.54;
+    let rad = 46.0;
+    let stroke = 7.0;
+    canvas.draw_arc_ring(cx, cy, rad, stroke, -225.0, 45.0, palette.surface_container_highest, opacity);
+    if sys.dash.mem_pct > 0.005 {
+        canvas.draw_arc_ring(
+            cx,
+            cy,
+            rad,
+            stroke,
+            -225.0,
+            -225.0 + 270.0 * sys.dash.mem_pct.clamp(0.0, 1.0),
+            accent,
+            opacity,
+        );
+    }
+
+    fonts.draw_text(
+        canvas,
+        &format!("{:.1}%", sys.dash.mem_pct * 100.0),
+        cx - 42.0,
+        cy - 14.0,
+        84.0,
+        24.0,
+        17.0,
+        true,
+        accent,
+        opacity,
+        0.5,
+    );
+    fonts.draw_text(
+        canvas,
+        "Used",
+        cx - 32.0,
+        cy + 10.0,
+        64.0,
+        16.0,
+        font_size::SMALL,
+        false,
+        palette.on_surface_variant,
+        opacity,
+        0.5,
+    );
+
+    let usage_txt = format!("{:.1} / {:.1} GiB", sys.dash.mem_used_gib, sys.dash.mem_total_gib);
+    fonts.draw_text(
+        canvas,
+        &usage_txt,
+        r.x + 8.0,
+        r.y + r.h - 28.0,
+        r.w - 16.0,
+        20.0,
+        font_size::SMALLER,
+        false,
+        palette.on_surface,
+        opacity,
+        0.5,
+    );
+}
+
+fn draw_storage_card(
+    canvas: &mut Canvas<'_>,
+    r: Rect,
+    palette: &Palette,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    opacity: f32,
+) {
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+    let accent = palette.secondary;
+    draw_sdf_rect(
+        canvas,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        [rounding::EXTRA_LARGE_INCREASED; 4],
+        palette.surface_container,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    let rad = 46.0;
+    let stroke = 7.0;
+    let cx = r.x + padding::LARGE + rad + 4.0;
+    let cy = r.y + r.h * 0.5;
+
+    canvas.draw_arc_ring(cx, cy, rad, stroke, -225.0, 45.0, palette.surface_container_highest, opacity);
+    if sys.dash.storage_pct > 0.005 {
+        canvas.draw_arc_ring(
+            cx,
+            cy,
+            rad,
+            stroke,
+            -225.0,
+            -225.0 + 270.0 * sys.dash.storage_pct.clamp(0.0, 1.0),
+            accent,
+            opacity,
+        );
+    }
+
+    draw_icon(canvas, Icon::Storage, cx, cy - 18.0, 16.0, accent, opacity, false);
+    fonts.draw_text(
+        canvas,
+        &format!("{:.0}%", sys.dash.storage_pct * 100.0),
+        cx - 34.0,
+        cy - 4.0,
+        68.0,
+        22.0,
+        16.0,
+        true,
+        accent,
+        opacity,
+        0.5,
+    );
+    fonts.draw_text(
+        canvas,
+        "Used",
+        cx - 28.0,
+        cy + 16.0,
+        56.0,
+        16.0,
+        font_size::SMALL,
+        false,
+        palette.on_surface_variant,
+        opacity,
+        0.5,
+    );
+
+    let tx = cx + rad + spacing::MEDIUM;
+    let tw = (r.x + r.w - tx - padding::MEDIUM).max(70.0);
+    fonts.draw_text(
+        canvas,
+        "Storage",
+        tx,
+        cy - 30.0,
+        tw,
+        22.0,
+        font_size::LARGER,
+        true,
+        palette.on_surface,
+        opacity,
+        0.0,
+    );
+    fonts.draw_text(
+        canvas,
+        &format!("{:.0} / {:.0} GiB", sys.dash.storage_used_gib, sys.dash.storage_total_gib),
+        tx,
+        cy - 4.0,
+        tw,
+        20.0,
+        font_size::NORMAL,
+        true,
+        accent,
+        opacity,
+        0.0,
+    );
+    fonts.draw_text(
+        canvas,
+        "Root (/)",
+        tx,
+        cy + 18.0,
+        tw,
+        18.0,
+        font_size::SMALL,
+        false,
+        palette.on_surface_variant,
+        opacity,
+        0.0,
+    );
+}
+
+fn draw_network_card(
+    canvas: &mut Canvas<'_>,
+    r: Rect,
+    palette: &Palette,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    opacity: f32,
+) {
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+    draw_sdf_rect(
+        canvas,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        [rounding::EXTRA_LARGE; 4],
+        palette.surface_container,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    let pad = padding::LARGE;
+    draw_icon(canvas, Icon::SwapVert, r.x + pad + 8.0, r.y + pad + 10.0, 17.0, palette.primary, opacity, false);
+    fonts.draw_text(
+        canvas,
+        "Network",
+        r.x + pad + 24.0,
+        r.y + pad,
+        r.w - pad * 2.0 - 24.0,
+        20.0,
+        font_size::LARGER,
+        true,
+        palette.on_surface,
+        opacity,
+        0.0,
+    );
+
+    // Sparkline graph area (`NetworkCard.qml` SparklineItem)
+    let graph_rect = Rect {
+        x: r.x + pad,
+        y: r.y + pad + 28.0,
+        w: r.w - pad * 2.0,
+        h: (r.h - pad * 2.0 - 74.0).max(48.0),
+    };
+    draw_sdf_rect(
+        canvas,
+        graph_rect.x,
+        graph_rect.y,
+        graph_rect.w,
+        graph_rect.h,
+        [rounding::MEDIUM; 4],
+        palette.surface_container_low,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    let down_vec: Vec<f32> = sys.dash.net_down_hist.iter().copied().collect();
+    let up_vec: Vec<f32> = sys.dash.net_up_hist.iter().copied().collect();
+
+    if down_vec.len() < 2 {
+        fonts.draw_text(
+            canvas,
+            "Collecting data…",
+            graph_rect.x,
+            graph_rect.y,
+            graph_rect.w,
+            graph_rect.h,
+            font_size::SMALL,
+            false,
+            palette.outline,
+            opacity,
+            0.5,
+        );
+    } else {
+        let max_v = down_vec
+            .iter()
+            .chain(up_vec.iter())
+            .copied()
+            .fold(1024.0_f32, f32::max);
+        // Line 1: Upload (m3secondary, 0.15 fill)
+        canvas.draw_sparkline(
+            graph_rect,
+            &up_vec,
+            NET_HISTORY_LEN,
+            max_v,
+            2.0,
+            palette.secondary,
+            0.16,
+            opacity,
+        );
+        // Line 2: Download (m3tertiary, 0.20 fill)
+        canvas.draw_sparkline(
+            graph_rect,
+            &down_vec,
+            NET_HISTORY_LEN,
+            max_v,
+            2.2,
+            palette.tertiary,
+            0.22,
+            opacity,
+        );
+    }
+
+    // Download & Upload rows at bottom
+    let row1_y = r.y + r.h - pad - 36.0;
+    let row2_y = r.y + r.h - pad - 16.0;
+    let inner_w = r.w - pad * 2.0;
+
+    draw_icon(canvas, Icon::Download, r.x + pad + 7.0, row1_y + 8.0, 14.0, palette.tertiary, opacity, false);
+    fonts.draw_text(canvas, "Download", r.x + pad + 20.0, row1_y, inner_w * 0.5, 16.0, font_size::SMALL, false, palette.on_surface_variant, opacity, 0.0);
+    fonts.draw_text(canvas, &format_throughput(sys.dash.net_down_bps), r.x + pad, row1_y, inner_w, 16.0, font_size::SMALL, true, palette.tertiary, opacity, 1.0);
+
+    draw_icon(canvas, Icon::Upload, r.x + pad + 7.0, row2_y + 8.0, 14.0, palette.secondary, opacity, false);
+    fonts.draw_text(canvas, "Upload", r.x + pad + 20.0, row2_y, inner_w * 0.5, 16.0, font_size::SMALL, false, palette.on_surface_variant, opacity, 0.0);
+    fonts.draw_text(canvas, &format_throughput(sys.dash.net_up_bps), r.x + pad, row2_y, inner_w, 16.0, font_size::SMALL, true, palette.secondary, opacity, 1.0);
+}
+
+fn draw_battery_tank(
+    canvas: &mut Canvas<'_>,
+    r: Rect,
+    palette: &Palette,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    opacity: f32,
+) {
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+    let pct = sys.dash.battery_pct.clamp(0.0, 1.0);
+
+    // Tank container (`BatteryTank.qml`: m3secondaryContainer, radius large)
+    draw_sdf_rect(
+        canvas,
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        [rounding::LARGE; 4],
+        palette.secondary_container,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    // Rising liquid level (`m3secondary`)
+    let fill_h = (r.h * pct).max(10.0);
+    let fill_y = r.y + r.h - fill_h;
+    draw_sdf_rect(
+        canvas,
+        r.x,
+        fill_y,
+        r.w,
+        fill_h,
+        [rounding::EXTRA_SMALL, rounding::LARGE, rounding::LARGE, rounding::EXTRA_SMALL],
+        palette.secondary,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    let pad = padding::MEDIUM;
+    let top_in_liquid = (r.y + pad + 24.0) >= fill_y;
+    let bot_in_liquid = (r.y + r.h - pad - 24.0) >= fill_y;
+
+    let top_fg = if top_in_liquid {
+        palette.surface
+    } else {
+        palette.on_surface
+    };
+    let top_accent = if top_in_liquid {
+        palette.surface
+    } else {
+        palette.primary
+    };
+    let bot_fg = if bot_in_liquid {
+        palette.surface
+    } else {
+        palette.on_surface
+    };
+
+    draw_icon(canvas, Icon::Battery, r.x + pad + 11.0, r.y + pad + 14.0, 22.0, top_accent, opacity, true);
+    fonts.draw_text(
+        canvas,
+        "Battery",
+        r.x + pad,
+        r.y + pad + 30.0,
+        r.w - pad * 2.0,
+        20.0,
+        font_size::NORMAL,
+        true,
+        top_fg,
+        opacity,
+        0.0,
+    );
+
+    fonts.draw_text(
+        canvas,
+        &sys.dash.battery_time_str,
+        r.x + pad,
+        r.y + r.h - pad - 54.0,
+        r.w - pad * 2.0,
+        18.0,
+        font_size::SMALL,
+        false,
+        bot_fg,
+        opacity * 0.85,
+        1.0,
+    );
+    fonts.draw_text(
+        canvas,
+        &format!("{:.0}%", pct * 100.0),
+        r.x + pad,
+        r.y + r.h - pad - 34.0,
+        r.w - pad * 2.0,
+        32.0,
+        26.0,
+        true,
+        bot_fg,
+        opacity,
+        1.0,
+    );
+}
+
+// =============================================================================
+// Caelestia SDF Blob & SDF Rect Core Rasterizers
+// =============================================================================
+
+fn draw_island_blob(
+    canvas: &mut Canvas<'_>,
+    logical_w: f32,
+    logical_h: f32,
+    island: &IslandState,
+    palette: &Palette,
+    cfg: &Config,
+    border_mode: bool,
+) {
+    let rect = island.island_rect(logical_w, cfg);
+    let smooth = cfg.appearance.smoothing * cfg.round_scale();
+    let scale_f = canvas.scale as f32;
+    let aa_half = 0.65 / scale_f;
+
+    let blob_rect = BlobRect::uniform_radius(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        cfg.appearance.rounding,
+    );
+    let inv_frame = InvertedFrame {
+        outer_w: logical_w,
+        outer_h: logical_h.max(600.0),
+        border_top: cfg.appearance.border_thickness,
+        border_bottom: 0.0,
+        border_left: 0.0,
+        border_right: 0.0,
+        radius: cfg.appearance.rounding,
+    };
+
+    let prepared = prepare_rect(&blob_rect, Some(inv_frame), smooth, true);
+    let bg_color = palette.surface.with_alpha(cfg.appearance.opacity);
+    let blob_opacity = if border_mode { 1.0 } else { island.opacity(cfg) };
+    let solid_px = pack_premul(bg_color, blob_opacity);
+
+    if solid_px == 0 {
+        return;
+    }
+
+    let pad = smooth + 2.0;
+    let px_x0 = if border_mode {
+        0
+    } else {
+        ((rect.x - pad) * scale_f).floor().max(0.0) as i32
+    };
+    let px_x1 = if border_mode {
+        canvas.width
+    } else {
+        ((rect.x + rect.w + pad) * scale_f)
+            .ceil()
+            .min(canvas.width as f32) as i32
+    };
+    let px_y0 = 0;
+    let px_y1 = ((rect.y + rect.h + 2.0)
+        .max(cfg.appearance.border_thickness + pad)
+        * scale_f)
+        .ceil()
+        .min(canvas.height as f32) as i32;
+
+    if px_x0 >= px_x1 || px_y0 >= px_y1 {
+        return;
+    }
+
+    let max_r = prepared.radii[1].max(prepared.radii[2]).max(smooth) + 2.0;
+    let inner_x0 = ((rect.x + max_r) * scale_f).ceil() as i32;
+    let inner_x1 = ((rect.x + rect.w - max_r) * scale_f).floor() as i32;
+    let inner_y0 = (rect.y.max(0.0) * scale_f).ceil() as i32;
+    let inner_y1 = ((rect.y + rect.h - max_r) * scale_f).floor() as i32;
+    let has_fast_interior = !border_mode && inner_x0 < inner_x1 && inner_y0 < inner_y1;
+
+    let inv_scale = 1.0 / scale_f;
+
+    for iy in px_y0..px_y1 {
+        let py = (iy as f32 + 0.5) * inv_scale;
+        let row_in_fast = has_fast_interior && iy >= inner_y0 && iy < inner_y1;
+
+        if row_in_fast {
+            let left_end = inner_x0.min(px_x1);
+            for ix in px_x0..left_end {
+                let px = (ix as f32 + 0.5) * inv_scale;
+                let d = eval_notch_sdf(px, py, &prepared, smooth);
+                if d < aa_half {
+                    let cov = if d <= -aa_half {
+                        1.0
+                    } else {
+                        1.0 - cpu_smoothstep(-aa_half, aa_half, d)
+                    };
+                    let col = if cov >= 0.999 {
+                        solid_px
+                    } else {
+                        pack_premul(bg_color, blob_opacity * cov)
+                    };
+                    canvas.write_pixel(ix, iy, col);
+                }
+            }
+
+            canvas.fill_span_opaque_or_blend(iy, inner_x0, inner_x1, solid_px, true);
+
+            let right_start = inner_x1.max(px_x0);
+            for ix in right_start..px_x1 {
+                let px = (ix as f32 + 0.5) * inv_scale;
+                let d = eval_notch_sdf(px, py, &prepared, smooth);
+                if d < aa_half {
+                    let cov = if d <= -aa_half {
+                        1.0
+                    } else {
+                        1.0 - cpu_smoothstep(-aa_half, aa_half, d)
+                    };
+                    let col = if cov >= 0.999 {
+                        solid_px
+                    } else {
+                        pack_premul(bg_color, blob_opacity * cov)
+                    };
+                    canvas.write_pixel(ix, iy, col);
+                }
+            }
+        } else {
+            for ix in px_x0..px_x1 {
+                let px = (ix as f32 + 0.5) * inv_scale;
+                let d = if border_mode {
+                    eval_frame_sdf(px, py, &prepared, &inv_frame, smooth)
+                } else {
+                    eval_notch_sdf(px, py, &prepared, smooth)
+                };
+                if d < aa_half {
+                    let cov = if d <= -aa_half {
+                        1.0
+                    } else {
+                        1.0 - cpu_smoothstep(-aa_half, aa_half, d)
+                    };
+                    let col = if cov >= 0.999 {
+                        solid_px
+                    } else {
+                        pack_premul(bg_color, blob_opacity * cov)
+                    };
+                    canvas.write_pixel(ix, iy, col);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_sdf_rect(
+    canvas: &mut Canvas<'_>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radii: [f32; 4],
+    color: Rgba,
+    border_color: Rgba,
+    border_width: f32,
+    opacity: f32,
+) {
+    if w <= 0.5 || h <= 0.5 || opacity <= 0.001 {
+        return;
+    }
+
+    let scale_f = canvas.scale as f32;
+    let inv_scale = 1.0 / scale_f;
+    let aa_half = 0.65 * inv_scale;
+
+    let rs = canvas.round_scale;
+    let max_r = (w.min(h) * 0.5).max(0.0);
+    let r = if rs <= 0.001 {
+        [0.0; 4]
+    } else {
+        [
+            (radii[0] * rs).min(max_r),
+            (radii[1] * rs).min(max_r),
+            (radii[2] * rs).min(max_r),
+            (radii[3] * rs).min(max_r),
+        ]
+    };
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+
+    let px_x0 = ((x - 1.0) * scale_f).floor().max(0.0) as i32;
+    let px_x1 = ((x + w + 1.0) * scale_f)
+        .ceil()
+        .min(canvas.width as f32) as i32;
+    let px_y0 = ((y - 1.0) * scale_f).floor().max(0.0) as i32;
+    let px_y1 = ((y + h + 1.0) * scale_f)
+        .ceil()
+        .min(canvas.height as f32) as i32;
+    if px_x0 >= px_x1 || px_y0 >= px_y1 {
+        return;
+    }
+
+    let solid_fill = pack_premul(color, opacity);
+    let has_border = border_width > 0.01 && border_color.a > 0.001;
+    let inset = r[0].max(r[1]).max(r[2]).max(r[3]).max(border_width + 1.5) + 1.5;
+
+    let inner_x0 = ((x + inset) * scale_f).ceil() as i32;
+    let inner_x1 = ((x + w - inset) * scale_f).floor() as i32;
+    let inner_y0 = ((y + inset) * scale_f).ceil() as i32;
+    let inner_y1 = ((y + h - inset) * scale_f).floor() as i32;
+    let has_fast_interior = inner_x0 < inner_x1 && inner_y0 < inner_y1;
+
+    for iy in px_y0..px_y1 {
+        let py = (iy as f32 + 0.5) * inv_scale;
+        let row_in_fast = has_fast_interior && iy >= inner_y0 && iy < inner_y1;
+
+        if row_in_fast {
+            let left_end = inner_x0.min(px_x1);
+            for ix in px_x0..left_end {
+                let px = (ix as f32 + 0.5) * inv_scale;
+                let col = sample_rect_pixel(
+                    px, py, cx, cy, hw, hh, r, color, border_color, border_width, has_border,
+                    opacity, aa_half, solid_fill,
+                );
+                if col != 0 {
+                    canvas.blend_pixel(ix, iy, col);
+                }
+            }
+
+            canvas.fill_span_opaque_or_blend(iy, inner_x0, inner_x1, solid_fill, false);
+
+            let right_start = inner_x1.max(px_x0);
+            for ix in right_start..px_x1 {
+                let px = (ix as f32 + 0.5) * inv_scale;
+                let col = sample_rect_pixel(
+                    px, py, cx, cy, hw, hh, r, color, border_color, border_width, has_border,
+                    opacity, aa_half, solid_fill,
+                );
+                if col != 0 {
+                    canvas.blend_pixel(ix, iy, col);
+                }
+            }
+        } else {
+            for ix in px_x0..px_x1 {
+                let px = (ix as f32 + 0.5) * inv_scale;
+                let col = sample_rect_pixel(
+                    px, py, cx, cy, hw, hh, r, color, border_color, border_width, has_border,
+                    opacity, aa_half, solid_fill,
+                );
+                if col != 0 {
+                    canvas.blend_pixel(ix, iy, col);
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_rect_pixel(
+    px: f32,
+    py: f32,
+    cx: f32,
+    cy: f32,
+    hw: f32,
+    hh: f32,
+    r: [f32; 4],
+    color: Rgba,
+    border_color: Rgba,
+    border_width: f32,
+    has_border: bool,
+    opacity: f32,
+    aa_half: f32,
+    solid_fill: u32,
+) -> u32 {
+    let d = sd_rounded_box4(px, py, cx, cy, hw, hh, r);
+    if d >= aa_half {
+        return 0;
+    }
+    let fill_cov = if d <= -aa_half {
+        1.0
+    } else {
+        1.0 - cpu_smoothstep(-aa_half, aa_half, d)
+    };
+
+    if !has_border {
+        return if fill_cov >= 0.999 {
+            solid_fill
+        } else {
+            pack_premul(color, opacity * fill_cov)
+        };
+    }
+
+    let inner_d = d + border_width;
+    if inner_d <= -aa_half && fill_cov >= 0.999 {
+        return solid_fill;
+    }
+
+    let inner_t = 1.0 - cpu_smoothstep(-aa_half, aa_half, inner_d);
+    let col = border_color.lerp(color, inner_t);
+    pack_premul(col, opacity * fill_cov)
+}
+
+
+/// Applies layered translucent glass alpha to surface container tiers when `translucent_cards` is enabled,
+/// keeping text, icons, primary accents, and glowing lyrics at crisp 100% opacity!
+fn glass_palette(mut p: Palette, cfg: &Config) -> Palette {
+    if cfg.appearance.translucent_cards {
+        p.surface_container_low = p.surface_container_low.with_alpha(cfg.card_alpha(0.76));
+        p.surface_container = p.surface_container.with_alpha(cfg.card_alpha(0.84));
+        p.surface_container_high = p.surface_container_high.with_alpha(cfg.card_alpha(0.90));
+        p.surface_container_highest = p.surface_container_highest.with_alpha(cfg.card_alpha(0.95));
+    }
+    p
+}
+
+// =============================================================================
+// iOS Dynamic Island Mode (Floating Pill + Liquid Metaball Split + Expanded Hub)
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ios_dynamic_island(
+    canvas: &mut Canvas<'_>,
+    logical_w: f32,
+    _logical_h: f32,
+    island: &mut IslandState,
+    palette: &Palette,
+    cfg: &Config,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    assets: &MediaAssets,
+    cava: &mut CavaEngine,
+    lyrics: &LyricsProvider,
+    shelf: &FileShelf,
+    timer: &FocusTimer,
+    elapsed_sec: f32,
+) {
+    let pill = island.island_rect(logical_w, cfg);
+    let expand = island.ios_expand.value().clamp(0.0, 1.0);
+    let bubble = island.ios_bubble(logical_w, cfg);
+
+    // Radius morphs smoothly from compact capsule -> expanded card, scaling all the way to 0px rectangle!
+    let rs = cfg.round_scale();
+    let compact_r = (pill.h * 0.5 * rs).min(pill.h * 0.5);
+    let expanded_r = cfg.appearance.rounding.clamp(0.0, 36.0).min(pill.h * 0.5);
+    let pill_r = (compact_r * (1.0 - expand) + expanded_r * expand).min(pill.h * 0.5);
+
+    // 1. Render floating pill + detached metaball bubble with circular `smin` neck (or crisp squares at 0px)!
+    draw_floating_pill_metaball(
+        canvas,
+        pill,
+        pill_r,
+        bubble,
+        rs,
+        palette.surface.with_alpha(cfg.appearance.opacity),
+        palette.outline_variant.with_alpha(if island.drag_over_active { 0.85 } else { 0.34 }),
+        if island.drag_over_active { palette.primary } else { palette.outline_variant },
+        island.drag_over_active,
+    );
+
+    // Register detached metaball bubble click hit target
+    if let Some((bcx, bcy, br)) = bubble {
+        if br > 6.0 {
+            let bub_r = Rect {
+                x: bcx - br,
+                y: bcy - br,
+                w: br * 2.0,
+                h: br * 2.0,
+            };
+            register_hit(island, InteractiveId::IosBubbleClick, bub_r, br);
+            draw_ios_detached_bubble_content(
+                canvas,
+                bcx,
+                bcy,
+                br,
+                palette,
+                fonts,
+                sys,
+                shelf,
+                timer,
+                elapsed_sec,
+            );
+        }
+    }
+
+    // 2. Render either Compact Pill content or Expanded iOS Dynamic Island Hub
+    if expand < 0.35 {
+        let compact_alpha = (1.0 - expand / 0.35).clamp(0.0, 1.0);
+        draw_ios_compact_pill(
+            canvas,
+            pill,
+            palette,
+            cfg,
+            fonts,
+            sys,
+            assets,
+            shelf,
+            timer,
+            compact_alpha,
+            elapsed_sec,
+        );
+    } else {
+        let exp_alpha = ((expand - 0.35) / 0.65).clamp(0.0, 1.0);
+        draw_ios_expanded_hub(
+            canvas,
+            pill,
+            island,
+            palette,
+            cfg,
+            fonts,
+            sys,
+            assets,
+            cava,
+            lyrics,
+            shelf,
+            timer,
+            exp_alpha,
+            elapsed_sec,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_floating_pill_metaball(
+    canvas: &mut Canvas<'_>,
+    pill: Rect,
+    pill_r: f32,
+    bubble: Option<(f32, f32, f32)>,
+    round_scale: f32,
+    bg_color: Rgba,
+    border_col: Rgba,
+    highlight_col: Rgba,
+    drag_highlight: bool,
+) {
+    let scale_f = canvas.scale as f32;
+    let inv_scale = 1.0 / scale_f;
+    let aa_half = 0.65 * inv_scale;
+    let metaball_k = 14.0_f32 * round_scale;
+    let bubble_r = bubble.map_or(0.0, |(_, _, br)| (br * round_scale).min(br));
+
+    let cx = pill.x + pill.w * 0.5;
+    let cy = pill.y + pill.h * 0.5;
+    let hw = pill.w * 0.5;
+    let hh = pill.h * 0.5;
+
+    let mut min_x = pill.x - 3.0;
+    let mut max_x = pill.x + pill.w + 3.0;
+    let mut min_y = pill.y - 3.0;
+    let mut max_y = pill.y + pill.h + 3.0;
+
+    if let Some((bcx, bcy, br)) = bubble {
+        min_x = min_x.min(bcx - br - 3.0);
+        max_x = max_x.max(bcx + br + 3.0);
+        min_y = min_y.min(bcy - br - 3.0);
+        max_y = max_y.max(bcy + br + 3.0);
+    }
+
+    let px_x0 = (min_x * scale_f).floor().max(0.0) as i32;
+    let px_x1 = (max_x * scale_f).ceil().min(canvas.width as f32) as i32;
+    let px_y0 = (min_y * scale_f).floor().max(0.0) as i32;
+    let px_y1 = (max_y * scale_f).ceil().min(canvas.height as f32) as i32;
+
+    let solid_px = pack_premul(bg_color, 1.0);
+    let border_w = if drag_highlight { 2.0 } else { 1.0 };
+    let edge_col = if drag_highlight { highlight_col } else { border_col };
+
+    // Solid interior fast path (zero SDF evaluation in interior of pill!)
+    let inset = pill_r.max(border_w + 2.0) + 2.0;
+    let in_x0 = ((pill.x + inset) * scale_f).ceil() as i32;
+    let in_x1 = ((pill.x + pill.w - inset) * scale_f).floor() as i32;
+    let in_y0 = ((pill.y + inset) * scale_f).ceil() as i32;
+    let in_y1 = ((pill.y + pill.h - inset) * scale_f).floor() as i32;
+    let has_fast = bubble.is_none() && in_x0 < in_x1 && in_y0 < in_y1;
+
+    for iy in px_y0..px_y1 {
+        let py = (iy as f32 + 0.5) * inv_scale;
+        let row_fast = has_fast && iy >= in_y0 && iy < in_y1;
+
+        if row_fast {
+            for ix in px_x0..in_x0.min(px_x1) {
+                let px = (ix as f32 + 0.5) * inv_scale;
+                let d = eval_floating_pill_metaball_sdf(px, py, cx, cy, hw, hh, pill_r, None, 0.0, metaball_k);
+                write_pill_sdf_pixel(canvas, ix, iy, d, aa_half, border_w, bg_color, edge_col, solid_px);
+            }
+            canvas.fill_span_opaque_or_blend(iy, in_x0, in_x1, solid_px, true);
+            for ix in in_x1.max(px_x0)..px_x1 {
+                let px = (ix as f32 + 0.5) * inv_scale;
+                let d = eval_floating_pill_metaball_sdf(px, py, cx, cy, hw, hh, pill_r, None, 0.0, metaball_k);
+                write_pill_sdf_pixel(canvas, ix, iy, d, aa_half, border_w, bg_color, edge_col, solid_px);
+            }
+        } else {
+            for ix in px_x0..px_x1 {
+                let px = (ix as f32 + 0.5) * inv_scale;
+                let d = eval_floating_pill_metaball_sdf(px, py, cx, cy, hw, hh, pill_r, bubble, bubble_r, metaball_k);
+                write_pill_sdf_pixel(canvas, ix, iy, d, aa_half, border_w, bg_color, edge_col, solid_px);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn write_pill_sdf_pixel(
+    canvas: &mut Canvas<'_>,
+    ix: i32,
+    iy: i32,
+    d: f32,
+    aa_half: f32,
+    border_w: f32,
+    bg_color: Rgba,
+    border_col: Rgba,
+    solid_px: u32,
+) {
+    if d >= aa_half {
+        return;
+    }
+    let cov = if d <= -aa_half {
+        1.0
+    } else {
+        1.0 - cpu_smoothstep(-aa_half, aa_half, d)
+    };
+    let inner_d = d + border_w;
+    if inner_d <= -aa_half && cov >= 0.999 {
+        canvas.write_pixel(ix, iy, solid_px);
+        return;
+    }
+    let inner_t = 1.0 - cpu_smoothstep(-aa_half, aa_half, inner_d);
+    let col = border_col.lerp(bg_color, inner_t);
+    canvas.write_pixel(ix, iy, pack_premul(col, cov));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ios_detached_bubble_content(
+    canvas: &mut Canvas<'_>,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    palette: &Palette,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    shelf: &FileShelf,
+    timer: &FocusTimer,
+    elapsed_sec: f32,
+) {
+    let alpha = ((r - 6.0) / 10.0).clamp(0.0, 1.0);
+    if sys.utils.recording {
+        let pulse = 0.45 + 0.55 * ((elapsed_sec * 4.2).sin() * 0.5 + 0.5);
+        canvas.draw_circle(cx, cy, r * 0.38, palette.error, alpha * pulse);
+    } else if timer.is_active() {
+        canvas.draw_circle_ring(cx, cy, r - 4.5, 2.6, palette.surface_container_highest, alpha);
+        canvas.draw_arc_ring(
+            cx,
+            cy,
+            r - 4.5,
+            2.6,
+            -90.0,
+            -90.0 + 360.0 * timer.progress().max(0.04),
+            palette.primary,
+            alpha,
+        );
+        draw_icon(canvas, Icon::Timer, cx, cy, 13.0, palette.primary, alpha, false);
+    } else if !shelf.is_empty() {
+        draw_icon(canvas, Icon::Folder, cx - 2.0, cy, 13.0, palette.primary, alpha, true);
+        fonts.draw_text(
+            canvas,
+            &shelf.len().to_string(),
+            cx + 2.0,
+            cy - 7.0,
+            14.0,
+            14.0,
+            10.0,
+            true,
+            palette.on_surface,
+            alpha,
+            0.5,
+        );
+    } else if sys.utils.idle_inhibit {
+        draw_icon(canvas, Icon::Coffee, cx, cy, 15.0, palette.tertiary, alpha, false);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ios_compact_pill(
+    canvas: &mut Canvas<'_>,
+    pill: Rect,
+    palette: &Palette,
+    cfg: &Config,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    assets: &MediaAssets,
+    shelf: &FileShelf,
+    timer: &FocusTimer,
+    opacity: f32,
+    elapsed_sec: f32,
+) {
+    let has_media = sys.dash.media_title != "Nothing Playing";
+    let cy = pill.y + pill.h * 0.5;
+
+    if has_media {
+        // Leading circular album art thumbnail
+        let art_d = (pill.h - 10.0).clamp(18.0, 28.0);
+        let art_cx = pill.x + 8.0 + art_d * 0.5;
+        if let Some(cover) = assets.cover_image() {
+            canvas.draw_rounded_rect_image(&cover, art_cx, cy, art_d, art_d * 0.5, opacity);
+        } else {
+            draw_sdf_rect(canvas, art_cx - art_d * 0.5, cy - art_d * 0.5, art_d, art_d, [art_d * 0.5; 4], palette.primary_container, Rgba::new(0.0, 0.0, 0.0, 0.0), 0.0, opacity);
+            draw_icon(canvas, Icon::MusicNote, art_cx, cy, 13.0, palette.on_primary_container, opacity, true);
+        }
+
+        // Center track title
+        let text_x = art_cx + art_d * 0.5 + 9.0;
+        let eq_w = 34.0;
+        let text_w = (pill.x + pill.w - text_x - eq_w - 14.0).max(40.0);
+        fonts.draw_text(
+            canvas,
+            &sys.dash.media_title,
+            text_x,
+            pill.y,
+            text_w,
+            pill.h,
+            font_size::SMALLER,
+            true,
+            palette.on_surface,
+            opacity,
+            0.0,
+        );
+
+        // Trailing 5-bar iOS waveform equalizer (zero extra CPU/process overhead!)
+        let eq_x0 = pill.x + pill.w - 12.0 - eq_w;
+        for b in 0..5 {
+            let phase = elapsed_sec * 6.5 + b as f32 * 1.15;
+            let amp = if sys.dash.media_playing {
+                0.28 + 0.72 * (phase.sin() * 0.5 + 0.5)
+            } else {
+                0.22
+            };
+            let bh = (pill.h * 0.48 * amp).max(4.0);
+            let bx = eq_x0 + b as f32 * 6.5;
+            let col = palette.primary.lerp(palette.tertiary, b as f32 * 0.18);
+            draw_sdf_rect(
+                canvas,
+                bx,
+                cy - bh * 0.5,
+                3.4,
+                bh,
+                [1.7; 4],
+                col,
+                Rgba::new(0.0, 0.0, 0.0, 0.0),
+                0.0,
+                opacity,
+            );
+        }
+    } else {
+        // Minimal idle floating pill: Live Clock + subtle live activity dot/status
+        let now = Local::now();
+        let clock_str = if cfg.appearance.twelve_hour_clock {
+            if cfg.appearance.show_clock_seconds {
+                now.format("%I:%M:%S %p").to_string()
+            } else {
+                now.format("%I:%M %p").to_string()
+            }
+        } else if cfg.appearance.show_clock_seconds {
+            now.format("%H:%M:%S").to_string()
+        } else {
+            now.format("%H:%M").to_string()
+        };
+
+        let dot_col = if sys.utils.recording {
+            palette.error
+        } else if timer.running {
+            palette.primary
+        } else if !shelf.is_empty() {
+            palette.secondary
+        } else {
+            palette.primary.with_alpha(0.75)
+        };
+
+        canvas.draw_circle(pill.x + 18.0, cy, 4.0, dot_col, opacity);
+
+        let right_label = if timer.running {
+            timer.formatted()
+        } else if !shelf.is_empty() {
+            format!("{} file{}", shelf.len(), if shelf.len() == 1 { "" } else { "s" })
+        } else {
+            clock_str
+        };
+
+        fonts.draw_text(
+            canvas,
+            &right_label,
+            pill.x + 26.0,
+            pill.y,
+            pill.w - 40.0,
+            pill.h,
+            font_size::NORMAL,
+            true,
+            palette.on_surface,
+            opacity,
+            0.5,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_ios_expanded_hub(
+    canvas: &mut Canvas<'_>,
+    pill: Rect,
+    island: &mut IslandState,
+    palette: &Palette,
+    cfg: &Config,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    assets: &MediaAssets,
+    cava: &mut CavaEngine,
+    lyrics: &LyricsProvider,
+    shelf: &FileShelf,
+    timer: &FocusTimer,
+    opacity: f32,
+    elapsed_sec: f32,
+) {
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+    let pad = 16.0_f32;
+    let header_h = 34.0_f32;
+    let header_y = pill.y + 12.0;
+
+    let active_tab = if island.drag_over_active {
+        IosTab::Shelf
+    } else {
+        island.ios_tab
+    };
+
+    // Top compact pill switcher bar: [Media] [Shelf (N)] [Tools] ... [Settings] [Full Dash]
+    let tabs = [
+        (IosTab::Media, Icon::QueueMusic, "Media".to_string()),
+        (
+            IosTab::Shelf,
+            Icon::Folder,
+            if shelf.is_empty() {
+                "Shelf".into()
+            } else {
+                format!("Shelf ({})", shelf.len())
+            },
+        ),
+        (
+            IosTab::Tools,
+            Icon::Timer,
+            if timer.running {
+                timer.formatted()
+            } else {
+                "Tools".into()
+            },
+        ),
+    ];
+
+    let mut cx = pill.x + pad;
+    for (tab_id, icon, label) in tabs {
+        let is_act = active_tab == tab_id;
+        let tw = (fonts.measure_width(&label, font_size::SMALLER, is_act) + 42.0).max(84.0);
+        let tr = Rect {
+            x: cx,
+            y: header_y,
+            w: tw,
+            h: header_h,
+        };
+        let hit_id = InteractiveId::IosSwitchTab(tab_id);
+        register_hit(island, hit_id, tr, header_h * 0.5);
+
+        draw_sdf_rect(
+            canvas,
+            tr.x,
+            tr.y,
+            tr.w,
+            tr.h,
+            [header_h * 0.5; 4],
+            if is_act {
+                palette.primary
+            } else {
+                palette.surface_container_high
+            },
+            transparent,
+            0.0,
+            opacity,
+        );
+        draw_state_layer_hover(canvas, island, hit_id, tr, header_h * 0.5, palette.on_surface, opacity);
+        let fg = if is_act {
+            palette.on_primary
+        } else {
+            palette.on_surface_variant
+        };
+        draw_icon(canvas, icon, tr.x + 17.0, tr.y + tr.h * 0.5, 14.0, fg, opacity, is_act);
+        fonts.draw_text(
+            canvas,
+            &label,
+            tr.x + 28.0,
+            tr.y,
+            tr.w - 36.0,
+            tr.h,
+            font_size::SMALLER,
+            is_act,
+            fg,
+            opacity,
+            0.0,
+        );
+        cx += tw + 8.0;
+    }
+
+    // Right-aligned buttons: [⚙ Settings] + [⤢ Full Caelestia Dash]
+    let btn_s = header_h;
+    let dash_btn = Rect {
+        x: pill.x + pill.w - pad - btn_s,
+        y: header_y,
+        w: btn_s,
+        h: btn_s,
+    };
+    let gear_btn = Rect {
+        x: dash_btn.x - 8.0 - btn_s,
+        y: header_y,
+        w: btn_s,
+        h: btn_s,
+    };
+
+    register_hit(island, InteractiveId::IosSwitchTab(IosTab::Settings), gear_btn, btn_s * 0.5);
+    register_hit(island, InteractiveId::SwitchMode(IslandMode::Caelestia), dash_btn, btn_s * 0.5);
+
+    let gear_act = active_tab == IosTab::Settings;
+    draw_sdf_rect(
+        canvas,
+        gear_btn.x,
+        gear_btn.y,
+        gear_btn.w,
+        gear_btn.h,
+        [btn_s * 0.5; 4],
+        if gear_act {
+            palette.primary
+        } else {
+            palette.surface_container_high
+        },
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_state_layer_hover(canvas, island, InteractiveId::IosSwitchTab(IosTab::Settings), gear_btn, btn_s * 0.5, palette.primary, opacity);
+    draw_icon(
+        canvas,
+        Icon::Settings,
+        gear_btn.x + btn_s * 0.5,
+        gear_btn.y + btn_s * 0.5,
+        16.0,
+        if gear_act { palette.on_primary } else { palette.on_surface_variant },
+        opacity,
+        gear_act,
+    );
+
+    draw_sdf_rect(
+        canvas,
+        dash_btn.x,
+        dash_btn.y,
+        dash_btn.w,
+        dash_btn.h,
+        [btn_s * 0.5; 4],
+        palette.surface_container_high,
+        transparent,
+        0.0,
+        opacity,
+    );
+    draw_state_layer_hover(canvas, island, InteractiveId::SwitchMode(IslandMode::Caelestia), dash_btn, btn_s * 0.5, palette.on_surface, opacity);
+    draw_icon(
+        canvas,
+        Icon::Expand,
+        dash_btn.x + btn_s * 0.5,
+        dash_btn.y + btn_s * 0.5,
+        15.0,
+        palette.on_surface_variant,
+        opacity,
+        false,
+    );
+
+    // Body region below pill header
+    let body = Rect {
+        x: pill.x + pad,
+        y: header_y + header_h + 12.0,
+        w: pill.w - pad * 2.0,
+        h: (pill.y + pill.h - pad - (header_y + header_h + 12.0)).max(80.0),
+    };
+
+    match active_tab {
+        IosTab::Media => draw_ios_media_and_lyrics(
+            canvas,
+            island,
+            body,
+            palette,
+            cfg,
+            fonts,
+            sys,
+            assets,
+            cava,
+            lyrics,
+            opacity,
+            elapsed_sec,
+        ),
+        IosTab::Shelf => draw_shelf_panel(canvas, island, body, palette, fonts, shelf, opacity),
+        IosTab::Tools => {
+            draw_tools_panel(canvas, island, body, palette, fonts, sys, timer, opacity)
+        }
+        IosTab::Settings => {
+            draw_settings_panel(canvas, island, body, palette, cfg, fonts, sys, opacity)
+        }
+    }
+}
+
+/// Expanded iOS Media View: Left compact cover + mini Cava bars + wavy seekbar + controls;
+/// Right FULL RustWave multi-line character-synced glowing lyrics stage!
+#[allow(clippy::too_many_arguments)]
+fn draw_ios_media_and_lyrics(
+    canvas: &mut Canvas<'_>,
+    island: &mut IslandState,
+    body: Rect,
+    palette: &Palette,
+    _cfg: &Config,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    assets: &MediaAssets,
+    cava: &mut CavaEngine,
+    lyrics: &LyricsProvider,
+    opacity: f32,
+    elapsed_sec: f32,
+) {
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+    let gap = 14.0;
+    let left_w = 248.0_f32;
+    let right_w = (body.w - left_w - gap).max(200.0);
+
+    // Left mini player card
+    let left_r = Rect {
+        x: body.x,
+        y: body.y,
+        w: left_w,
+        h: body.h,
+    };
+    draw_sdf_rect(
+        canvas,
+        left_r.x,
+        left_r.y,
+        left_r.w,
+        left_r.h,
+        [rounding::EXTRA_LARGE; 4],
+        palette.surface_container,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    let pad = 14.0;
+    let art_s = 74.0;
+    let art_cx = left_r.x + pad + art_s * 0.5;
+    let art_cy = left_r.y + pad + art_s * 0.5;
+    if let Some(cover) = assets.cover_image() {
+        canvas.draw_rounded_rect_image(&cover, art_cx, art_cy, art_s, 18.0, opacity);
+    } else {
+        draw_sdf_rect(
+            canvas,
+            left_r.x + pad,
+            left_r.y + pad,
+            art_s,
+            art_s,
+            [18.0; 4],
+            palette.primary_container,
+            transparent,
+            0.0,
+            opacity,
+        );
+        draw_icon(canvas, Icon::QueueMusic, art_cx, art_cy, 28.0, palette.on_primary_container, opacity, true);
+    }
+
+    let meta_x = left_r.x + pad + art_s + 12.0;
+    let meta_w = (left_r.x + left_r.w - meta_x - pad).max(60.0);
+    fonts.draw_text(canvas, &sys.dash.media_title, meta_x, left_r.y + pad + 4.0, meta_w, 22.0, font_size::LARGER, true, palette.on_surface, opacity, 0.0);
+    fonts.draw_text(canvas, &sys.dash.media_artist, meta_x, left_r.y + pad + 26.0, meta_w, 18.0, font_size::SMALLER, false, palette.on_surface_variant, opacity, 0.0);
+
+    // Mini 16-bar Cava spectrum ribbon under artist
+    let bars = cava.sample_bars();
+    let eq_y = left_r.y + pad + 56.0;
+    let bar_count = 16usize;
+    let step = meta_w / bar_count as f32;
+    for i in 0..bar_count {
+        let sample = bars[(i * CAVA_BARS) / bar_count];
+        let v = if sys.dash.media_playing {
+            sample.max(0.14 + 0.12 * ((elapsed_sec * 5.0 + i as f32 * 0.6).sin() * 0.5 + 0.5))
+        } else {
+            0.12
+        };
+        let bh = (18.0 * v).clamp(3.0, 18.0);
+        let col = palette.primary.lerp(palette.tertiary, i as f32 / bar_count as f32);
+        draw_sdf_rect(
+            canvas,
+            meta_x + i as f32 * step,
+            eq_y + (18.0 - bh),
+            (step - 2.0).max(2.0),
+            bh,
+            [1.5; 4],
+            col,
+            transparent,
+            0.0,
+            opacity * 0.9,
+        );
+    }
+
+    // Wavy seekbar
+    let pos_sec = sys.dash.live_media_pos_sec();
+    let pos_ms = (pos_sec * 1000.0).round() as i64;
+    let len_sec = sys.dash.media_len_sec;
+    let progress = sys.dash.live_media_progress();
+
+    let seek_y = left_r.y + pad + art_s + 28.0;
+    let slider_x = left_r.x + pad;
+    let slider_w = left_r.w - pad * 2.0;
+    let seek_hit = Rect { x: slider_x, y: seek_y - 12.0, w: slider_w, h: 24.0 };
+    register_hit(island, InteractiveId::SliderMediaSeek, seek_hit, 12.0);
+
+    let knob_x = slider_x + slider_w * progress;
+    draw_sdf_rect(canvas, knob_x + 3.0, seek_y - 1.8, (slider_x + slider_w - knob_x - 3.0).max(0.0), 3.6, [1.8; 4], palette.surface_container_highest, transparent, 0.0, opacity);
+    canvas.draw_wavy_line(
+        slider_x,
+        seek_y,
+        (knob_x - slider_x).max(0.0),
+        3.2,
+        if sys.dash.media_playing { 2.6 } else { 0.0 },
+        18.0,
+        elapsed_sec * 4.5,
+        palette.primary,
+        opacity,
+    );
+    draw_sdf_rect(canvas, knob_x - 2.0, seek_y - 8.0, 4.0, 16.0, [2.0; 4], palette.primary, transparent, 0.0, opacity);
+
+    fonts.draw_text(canvas, &format_mmss(pos_sec), slider_x, seek_y + 10.0, 50.0, 14.0, 10.5, false, palette.on_surface_variant, opacity, 0.0);
+    fonts.draw_text(canvas, &format_mmss(len_sec), slider_x + slider_w - 50.0, seek_y + 10.0, 50.0, 14.0, 10.5, false, palette.on_surface_variant, opacity, 1.0);
+
+    // Transport buttons row
+    let ctrl_y = left_r.y + left_r.h - pad - 42.0;
+    let ctrl_cx = left_r.x + left_r.w * 0.5;
+    let play_w = 72.0;
+    let play_h = 42.0;
+    let side_s = 38.0;
+
+    let play_r = Rect { x: ctrl_cx - play_w * 0.5, y: ctrl_y, w: play_w, h: play_h };
+    let prev_r = Rect { x: play_r.x - 10.0 - side_s, y: ctrl_y + 2.0, w: side_s, h: side_s };
+    let next_r = Rect { x: play_r.x + play_w + 10.0, y: ctrl_y + 2.0, w: side_s, h: side_s };
+
+    register_hit(island, InteractiveId::MediaPrev, prev_r, side_s * 0.5);
+    register_hit(island, InteractiveId::MediaPlayPause, play_r, play_h * 0.5);
+    register_hit(island, InteractiveId::MediaNext, next_r, side_s * 0.5);
+
+    draw_sdf_rect(canvas, prev_r.x, prev_r.y, prev_r.w, prev_r.h, [side_s * 0.5; 4], palette.surface_container_high, transparent, 0.0, opacity);
+    draw_state_layer_hover(canvas, island, InteractiveId::MediaPrev, prev_r, side_s * 0.5, palette.on_surface, opacity);
+    draw_icon(canvas, Icon::SkipPrev, prev_r.x + side_s * 0.5, prev_r.y + side_s * 0.5, 16.0, palette.on_surface, opacity, true);
+
+    draw_sdf_rect(canvas, play_r.x, play_r.y, play_r.w, play_r.h, [play_h * 0.5; 4], palette.primary, transparent, 0.0, opacity);
+    draw_state_layer_hover(canvas, island, InteractiveId::MediaPlayPause, play_r, play_h * 0.5, palette.on_primary, opacity);
+    draw_icon(canvas, if sys.dash.media_playing { Icon::Pause } else { Icon::Play }, play_r.x + play_w * 0.5, play_r.y + play_h * 0.5, 20.0, palette.on_primary, opacity, true);
+
+    draw_sdf_rect(canvas, next_r.x, next_r.y, next_r.w, next_r.h, [side_s * 0.5; 4], palette.surface_container_high, transparent, 0.0, opacity);
+    draw_state_layer_hover(canvas, island, InteractiveId::MediaNext, next_r, side_s * 0.5, palette.on_surface, opacity);
+    draw_icon(canvas, Icon::SkipNext, next_r.x + side_s * 0.5, next_r.y + side_s * 0.5, 16.0, palette.on_surface, opacity, true);
+
+    // Right: Full Glowing Character-Synced Multi-Line Lyrics Stage!
+    let lyrics_r = Rect {
+        x: body.x + left_w + gap,
+        y: body.y,
+        w: right_w,
+        h: body.h,
+    };
+    draw_glowing_lyrics_stage(
+        canvas,
+        island,
+        lyrics_r,
+        palette,
+        fonts,
+        lyrics,
+        pos_ms,
+        progress,
+        opacity,
+        elapsed_sec,
+    );
+}
+
+// =============================================================================
+// Session Drag & Drop File Shelf (`src/shelf.rs`)
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shelf_panel(
+    canvas: &mut Canvas<'_>,
+    island: &mut IslandState,
+    body: Rect,
+    palette: &Palette,
+    fonts: &mut FontEngine,
+    shelf: &FileShelf,
+    opacity: f32,
+) {
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+    let action_h = 34.0;
+    let list_r = Rect {
+        x: body.x,
+        y: body.y,
+        w: body.w,
+        h: (body.h - action_h - 10.0).max(90.0),
+    };
+
+    // Main Dropzone Card
+    let drop_border = if island.drag_over_active {
+        palette.primary
+    } else {
+        palette.outline_variant.with_alpha(0.35)
+    };
+    let drop_bg = if island.drag_over_active {
+        palette.primary_container.with_alpha(0.35)
+    } else {
+        palette.surface_container
+    };
+    draw_sdf_rect(
+        canvas,
+        list_r.x,
+        list_r.y,
+        list_r.w,
+        list_r.h,
+        [rounding::EXTRA_LARGE; 4],
+        drop_bg,
+        drop_border,
+        if island.drag_over_active { 2.0 } else { 1.0 },
+        opacity,
+    );
+
+    if shelf.is_empty() {
+        let cx = list_r.x + list_r.w * 0.5;
+        let cy = list_r.y + list_r.h * 0.40;
+        draw_icon(
+            canvas,
+            Icon::Folder,
+            cx,
+            cy,
+            34.0,
+            if island.drag_over_active {
+                palette.primary
+            } else {
+                palette.on_surface_variant
+            },
+            opacity * 0.85,
+            island.drag_over_active,
+        );
+        let headline = if island.drag_over_active {
+            "Release to drop into Session Shelf"
+        } else {
+            "Drag & drop files here to hold for this session"
+        };
+        fonts.draw_text(
+            canvas,
+            headline,
+            list_r.x + 16.0,
+            cy + 24.0,
+            list_r.w - 32.0,
+            22.0,
+            font_size::NORMAL,
+            true,
+            if island.drag_over_active {
+                palette.primary
+            } else {
+                palette.on_surface
+            },
+            opacity,
+            0.5,
+        );
+        fonts.draw_text(
+            canvas,
+            "Drag items back out to any app, or click + Clipboard below",
+            list_r.x + 16.0,
+            cy + 46.0,
+            list_r.w - 32.0,
+            18.0,
+            font_size::SMALL,
+            false,
+            palette.on_surface_variant,
+            opacity * 0.8,
+            0.5,
+        );
+    } else {
+        // Render held session files (up to 4 visible clean rows with drag-out, copy, and remove)
+        let pad = 12.0;
+        let row_h = 40.0;
+        let row_gap = 6.0;
+        let max_rows = ((list_r.h - pad * 2.0 + row_gap) / (row_h + row_gap)).floor().max(1.0) as usize;
+        let show_count = shelf.items.len().min(max_rows);
+
+        for i in 0..show_count {
+            let item = &shelf.items[i];
+            let ry = list_r.y + pad + i as f32 * (row_h + row_gap);
+            let row_r = Rect {
+                x: list_r.x + pad,
+                y: ry,
+                w: list_r.w - pad * 2.0,
+                h: row_h,
+            };
+
+            let del_r = Rect {
+                x: row_r.x + row_r.w - 30.0,
+                y: ry + 6.0,
+                w: 28.0,
+                h: 28.0,
+            };
+            let copy_r = Rect {
+                x: del_r.x - 32.0,
+                y: ry + 6.0,
+                w: 28.0,
+                h: 28.0,
+            };
+            let drag_r = Rect {
+                x: row_r.x,
+                y: row_r.y,
+                w: (copy_r.x - row_r.x - 4.0).max(60.0),
+                h: row_r.h,
+            };
+
+            register_hit(island, InteractiveId::ShelfItem(i), drag_r, rounding::MEDIUM);
+            register_hit(island, InteractiveId::ShelfCopyItem(i), copy_r, 14.0);
+            register_hit(island, InteractiveId::ShelfRemoveItem(i), del_r, 14.0);
+
+            draw_sdf_rect(
+                canvas,
+                row_r.x,
+                row_r.y,
+                row_r.w,
+                row_r.h,
+                [rounding::MEDIUM; 4],
+                palette.surface_container_high,
+                transparent,
+                0.0,
+                opacity,
+            );
+            draw_state_layer_hover(canvas, island, InteractiveId::ShelfItem(i), drag_r, rounding::MEDIUM, palette.primary, opacity);
+
+            // File type badge pill
+            let badge_w = 46.0;
+            draw_sdf_rect(
+                canvas,
+                row_r.x + 8.0,
+                ry + 9.0,
+                badge_w,
+                22.0,
+                [11.0; 4],
+                if item.is_dir {
+                    palette.secondary_container
+                } else {
+                    palette.primary_container
+                },
+                transparent,
+                0.0,
+                opacity,
+            );
+            fonts.draw_text(
+                canvas,
+                &item.ext_badge,
+                row_r.x + 8.0,
+                ry + 9.0,
+                badge_w,
+                22.0,
+                10.0,
+                true,
+                palette.on_primary_container,
+                opacity,
+                0.5,
+            );
+
+            // Filename + Size
+            let name_x = row_r.x + 62.0;
+            let size_w = 56.0;
+            let name_w = (copy_r.x - name_x - size_w - 8.0).max(60.0);
+            fonts.draw_text(
+                canvas,
+                &item.display_name,
+                name_x,
+                ry,
+                name_w,
+                row_h,
+                font_size::SMALLER,
+                true,
+                palette.on_surface,
+                opacity,
+                0.0,
+            );
+            fonts.draw_text(
+                canvas,
+                &item.size_label,
+                copy_r.x - size_w - 6.0,
+                ry,
+                size_w,
+                row_h,
+                font_size::SMALL,
+                false,
+                palette.on_surface_variant,
+                opacity,
+                1.0,
+            );
+
+            // Copy & Delete icon buttons
+            draw_state_layer_hover(canvas, island, InteractiveId::ShelfCopyItem(i), copy_r, 14.0, palette.on_surface, opacity);
+            draw_icon(canvas, Icon::Copy, copy_r.x + 14.0, copy_r.y + 14.0, 14.0, palette.on_surface_variant, opacity, false);
+
+            draw_state_layer_hover(canvas, island, InteractiveId::ShelfRemoveItem(i), del_r, 14.0, palette.error, opacity);
+            draw_icon(canvas, Icon::Trash, del_r.x + 14.0, del_r.y + 14.0, 14.0, palette.error, opacity, false);
+        }
+    }
+
+    // Bottom Action Bar: [+ Clipboard] [Copy All] [Clear] + status hint
+    let bar_y = list_r.y + list_r.h + 10.0;
+    let paste_r = Rect { x: body.x, y: bar_y, w: 128.0, h: action_h };
+    let copy_all_r = Rect { x: paste_r.x + paste_r.w + 8.0, y: bar_y, w: 96.0, h: action_h };
+    let clear_r = Rect { x: copy_all_r.x + copy_all_r.w + 8.0, y: bar_y, w: 74.0, h: action_h };
+
+    register_hit(island, InteractiveId::ShelfPasteClipboard, paste_r, action_h * 0.5);
+    register_hit(island, InteractiveId::ShelfCopyAll, copy_all_r, action_h * 0.5);
+    register_hit(island, InteractiveId::ShelfClear, clear_r, action_h * 0.5);
+
+    draw_sdf_rect(canvas, paste_r.x, paste_r.y, paste_r.w, paste_r.h, [action_h * 0.5; 4], palette.primary_container, transparent, 0.0, opacity);
+    draw_state_layer_hover(canvas, island, InteractiveId::ShelfPasteClipboard, paste_r, action_h * 0.5, palette.primary, opacity);
+    draw_icon(canvas, Icon::Plus, paste_r.x + 17.0, bar_y + action_h * 0.5, 13.0, palette.on_primary_container, opacity, false);
+    fonts.draw_text(canvas, "Clipboard", paste_r.x + 28.0, bar_y, paste_r.w - 34.0, action_h, font_size::SMALLER, true, palette.on_primary_container, opacity, 0.0);
+
+    draw_sdf_rect(canvas, copy_all_r.x, copy_all_r.y, copy_all_r.w, copy_all_r.h, [action_h * 0.5; 4], palette.surface_container_high, transparent, 0.0, opacity);
+    draw_state_layer_hover(canvas, island, InteractiveId::ShelfCopyAll, copy_all_r, action_h * 0.5, palette.on_surface, opacity);
+    fonts.draw_text(canvas, "Copy All", copy_all_r.x, bar_y, copy_all_r.w, action_h, font_size::SMALLER, true, palette.on_surface, opacity, 0.5);
+
+    draw_sdf_rect(canvas, clear_r.x, clear_r.y, clear_r.w, clear_r.h, [action_h * 0.5; 4], palette.surface_container_high, transparent, 0.0, opacity);
+    draw_state_layer_hover(canvas, island, InteractiveId::ShelfClear, clear_r, action_h * 0.5, palette.error, opacity);
+    fonts.draw_text(canvas, "Clear", clear_r.x, bar_y, clear_r.w, action_h, font_size::SMALLER, false, palette.error, opacity, 0.5);
+
+    let hint_x = clear_r.x + clear_r.w + 10.0;
+    let hint_w = (body.x + body.w - hint_x).max(40.0);
+    let hint = shelf
+        .status_hint
+        .as_deref()
+        .unwrap_or("Drag any item out to drop");
+    fonts.draw_text(canvas, hint, hint_x, bar_y, hint_w, action_h, font_size::SMALL, false, palette.on_surface_variant, opacity * 0.85, 1.0);
+}
+
+// =============================================================================
+// Dynamic Island Utilities & Pomodoro Timer Panel
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tools_panel(
+    canvas: &mut Canvas<'_>,
+    island: &mut IslandState,
+    body: Rect,
+    palette: &Palette,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    timer: &FocusTimer,
+    opacity: f32,
+) {
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+    let gap = 12.0;
+    let left_w = 226.0;
+    let right_w = (body.w - left_w - gap).max(200.0);
+
+    // Left: Pomodoro / Focus Timer Card
+    let timer_r = Rect {
+        x: body.x,
+        y: body.y,
+        w: left_w,
+        h: body.h,
+    };
+    draw_sdf_rect(
+        canvas,
+        timer_r.x,
+        timer_r.y,
+        timer_r.w,
+        timer_r.h,
+        [rounding::EXTRA_LARGE; 4],
+        palette.surface_container,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    let cx = timer_r.x + timer_r.w * 0.5;
+    let ring_cy = timer_r.y + 68.0;
+    let ring_r = 46.0;
+    canvas.draw_circle_ring(cx, ring_cy, ring_r, 6.0, palette.surface_container_highest, opacity);
+    if timer.progress() > 0.005 {
+        canvas.draw_arc_ring(
+            cx,
+            ring_cy,
+            ring_r,
+            6.0,
+            -90.0,
+            -90.0 + 360.0 * timer.progress(),
+            if timer.finished { palette.tertiary } else { palette.primary },
+            opacity,
+        );
+    }
+    fonts.draw_text(
+        canvas,
+        &timer.formatted(),
+        cx - 44.0,
+        ring_cy - 14.0,
+        88.0,
+        28.0,
+        20.0,
+        true,
+        palette.on_surface,
+        opacity,
+        0.5,
+    );
+
+    // Preset chips: 5m | 15m | 25m | 45m
+    let presets = [5u64, 15, 25, 45];
+    let py = timer_r.y + 130.0;
+    let pw = (timer_r.w - 28.0 - 18.0) / 4.0;
+    for (i, &mins) in presets.iter().enumerate() {
+        let pr = Rect {
+            x: timer_r.x + 14.0 + i as f32 * (pw + 6.0),
+            y: py,
+            w: pw,
+            h: 26.0,
+        };
+        let hit_id = InteractiveId::TimerPreset(mins);
+        register_hit(island, hit_id, pr, 13.0);
+        let is_sel = timer.total.as_secs() == mins * 60;
+        draw_sdf_rect(
+            canvas,
+            pr.x,
+            pr.y,
+            pr.w,
+            pr.h,
+            [13.0; 4],
+            if is_sel { palette.secondary_container } else { palette.surface_container_high },
+            transparent,
+            0.0,
+            opacity,
+        );
+        draw_state_layer_hover(canvas, island, hit_id, pr, 13.0, palette.primary, opacity);
+        fonts.draw_text(canvas, &format!("{mins}m"), pr.x, pr.y, pr.w, pr.h, 11.0, is_sel, palette.on_surface, opacity, 0.5);
+    }
+
+    // Start/Pause + Reset buttons
+    let by = timer_r.y + timer_r.h - 48.0;
+    let start_r = Rect { x: timer_r.x + 14.0, y: by, w: timer_r.w - 94.0, h: 34.0 };
+    let reset_r = Rect { x: start_r.x + start_r.w + 8.0, y: by, w: 58.0, h: 34.0 };
+    register_hit(island, InteractiveId::TimerToggle, start_r, 17.0);
+    register_hit(island, InteractiveId::TimerReset, reset_r, 17.0);
+
+    draw_sdf_rect(canvas, start_r.x, start_r.y, start_r.w, start_r.h, [17.0; 4], palette.primary, transparent, 0.0, opacity);
+    draw_state_layer_hover(canvas, island, InteractiveId::TimerToggle, start_r, 17.0, palette.on_primary, opacity);
+    fonts.draw_text(
+        canvas,
+        if timer.running { "Pause" } else { "Start" },
+        start_r.x,
+        start_r.y,
+        start_r.w,
+        start_r.h,
+        font_size::SMALLER,
+        true,
+        palette.on_primary,
+        opacity,
+        0.5,
+    );
+
+    draw_sdf_rect(canvas, reset_r.x, reset_r.y, reset_r.w, reset_r.h, [17.0; 4], palette.surface_container_high, transparent, 0.0, opacity);
+    draw_state_layer_hover(canvas, island, InteractiveId::TimerReset, reset_r, 17.0, palette.on_surface, opacity);
+    fonts.draw_text(canvas, "Reset", reset_r.x, reset_r.y, reset_r.w, reset_r.h, font_size::SMALLER, false, palette.on_surface_variant, opacity, 0.5);
+
+    // Right: Quick Capture & Toggles + Volume/Brightness Sliders
+    let rx = body.x + left_w + gap;
+
+    // Row 1: 4 Quick Actions (Screenshot, Color Picker, Record, Keep Awake)
+    let act_h = 56.0;
+    let act_w = (right_w - 24.0) / 4.0;
+    let actions = [
+        (InteractiveId::ToolScreenshot, Icon::Camera, "Capture", false),
+        (InteractiveId::ToolColorPicker, Icon::Pipette, "Color", false),
+        (InteractiveId::ToggleRecord, Icon::ScreenRecord, if sys.utils.recording { "Stop" } else { "Rec" }, sys.utils.recording),
+        (InteractiveId::ToggleIdleInhibit, Icon::Coffee, "Awake", sys.utils.idle_inhibit),
+    ];
+    for (i, (id, icon, lbl, active)) in actions.iter().enumerate() {
+        let ar = Rect {
+            x: rx + i as f32 * (act_w + 8.0),
+            y: body.y,
+            w: act_w,
+            h: act_h,
+        };
+        register_hit(island, *id, ar, rounding::LARGE);
+        let bg = if *active {
+            if *id == InteractiveId::ToggleRecord { palette.error } else { palette.primary }
+        } else {
+            palette.surface_container
+        };
+        let fg = if *active { palette.on_primary } else { palette.on_surface };
+        draw_sdf_rect(canvas, ar.x, ar.y, ar.w, ar.h, [rounding::LARGE; 4], bg, transparent, 0.0, opacity);
+        draw_state_layer_hover(canvas, island, *id, ar, rounding::LARGE, fg, opacity);
+        draw_icon(canvas, *icon, ar.x + ar.w * 0.5, ar.y + 20.0, 18.0, fg, opacity, *active);
+        fonts.draw_text(canvas, lbl, ar.x, ar.y + 34.0, ar.w, 16.0, 10.5, *active, fg, opacity, 0.5);
+    }
+
+    // Row 2: 4 Connectivity/Audio toggles (Wi-Fi, Bluetooth, Mic, DND)
+    let row2_y = body.y + act_h + 10.0;
+    let row2_h = 44.0;
+    let toggles = [
+        (InteractiveId::ToggleWifi, Icon::Wifi, sys.utils.wifi_enabled),
+        (InteractiveId::ToggleBluetooth, Icon::Bluetooth, sys.utils.bluetooth_enabled),
+        (InteractiveId::ToggleMic, if sys.utils.mic_muted { Icon::MicOff } else { Icon::Mic }, !sys.utils.mic_muted),
+        (InteractiveId::ToggleDnd, Icon::Dnd, sys.utils.dnd),
+    ];
+    for (i, (id, icon, active)) in toggles.iter().enumerate() {
+        let tr = Rect {
+            x: rx + i as f32 * (act_w + 8.0),
+            y: row2_y,
+            w: act_w,
+            h: row2_h,
+        };
+        let rad = if *active { row2_h * 0.5 } else { rounding::LARGE };
+        register_hit(island, *id, tr, rad);
+        draw_sdf_rect(
+            canvas,
+            tr.x,
+            tr.y,
+            tr.w,
+            tr.h,
+            [rad; 4],
+            if *active { palette.secondary_container } else { palette.surface_container },
+            transparent,
+            0.0,
+            opacity,
+        );
+        draw_state_layer_hover(canvas, island, *id, tr, rad, palette.primary, opacity);
+        draw_icon(
+            canvas,
+            *icon,
+            tr.x + tr.w * 0.5,
+            tr.y + tr.h * 0.5,
+            18.0,
+            if *active { palette.primary } else { palette.on_surface_variant },
+            opacity,
+            *active,
+        );
+    }
+
+    // Row 3 & 4: Volume & Brightness FilledSliders
+    let s1_y = row2_y + row2_h + 12.0;
+    let s_h = 40.0;
+    let vol_r = Rect { x: rx, y: s1_y, w: right_w, h: s_h };
+    let bri_r = Rect { x: rx, y: s1_y + s_h + 10.0, w: right_w, h: s_h };
+
+    register_hit(island, InteractiveId::SliderVolume, vol_r, s_h * 0.5);
+    register_hit(island, InteractiveId::SliderBrightness, bri_r, s_h * 0.5);
+
+    draw_filled_slider(
+        canvas,
+        vol_r,
+        if sys.utils.volume_muted { 0.0 } else { sys.utils.volume_pct },
+        Icon::VolumeUp,
+        &format!("{}%", if sys.utils.volume_muted { 0 } else { (sys.utils.volume_pct * 100.0).round() as u32 }),
+        palette,
+        fonts,
+        opacity,
+    );
+    draw_filled_slider(
+        canvas,
+        bri_r,
+        sys.utils.brightness_pct,
+        Icon::Brightness,
+        &format!("{}%", (sys.utils.brightness_pct * 100.0).round() as u32),
+        palette,
+        fonts,
+        opacity,
+    );
+}
+
+// =============================================================================
+// Live In-Island Settings Panel (Transparency, Mode Switch, Glass Cards, Clock, Theme Sync)
+// =============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn draw_settings_panel(
+    canvas: &mut Canvas<'_>,
+    island: &mut IslandState,
+    body: Rect,
+    palette: &Palette,
+    cfg: &Config,
+    fonts: &mut FontEngine,
+    sys: &SystemBackend,
+    opacity: f32,
+) {
+    let transparent = Rgba::new(0.0, 0.0, 0.0, 0.0);
+    let gap = 12.0;
+    let left_w = (body.w - gap) * 0.54;
+    let right_w = body.w - left_w - gap;
+    let rx = body.x + left_w + gap;
+
+    // Left Card: Mode Switcher + Transparency Slider & Presets + Rounding Slider
+    let left_card = Rect { x: body.x, y: body.y, w: left_w, h: body.h };
+    draw_sdf_rect(
+        canvas,
+        left_card.x,
+        left_card.y,
+        left_card.w,
+        left_card.h,
+        [rounding::EXTRA_LARGE; 4],
+        palette.surface_container,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    let pad = 16.0;
+    let iw = left_card.w - pad * 2.0;
+    let ix = left_card.x + pad;
+    let mut y = left_card.y + 14.0;
+
+    fonts.draw_text(canvas, "Island Mode", ix, y, iw, 18.0, font_size::SMALLER, true, palette.on_surface_variant, opacity, 0.0);
+    y += 22.0;
+
+    // Mode pill toggle: [iOS Dynamic Island] | [Caelestia Dash]
+    let half_w = (iw - 8.0) * 0.5;
+    let ios_btn = Rect { x: ix, y, w: half_w, h: 34.0 };
+    let cae_btn = Rect { x: ix + half_w + 8.0, y, w: half_w, h: 34.0 };
+    register_hit(island, InteractiveId::SwitchMode(IslandMode::DynamicIsland), ios_btn, 17.0);
+    register_hit(island, InteractiveId::SwitchMode(IslandMode::Caelestia), cae_btn, 17.0);
+
+    for (mode, rect, lbl) in [
+        (IslandMode::DynamicIsland, ios_btn, "iOS Island"),
+        (IslandMode::Caelestia, cae_btn, "Caelestia Dash"),
+    ] {
+        let act = cfg.mode.style == mode;
+        draw_sdf_rect(
+            canvas,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            [17.0; 4],
+            if act { palette.primary } else { palette.surface_container_high },
+            transparent,
+            0.0,
+            opacity,
+        );
+        draw_state_layer_hover(canvas, island, InteractiveId::SwitchMode(mode), rect, 17.0, palette.on_surface, opacity);
+        fonts.draw_text(
+            canvas,
+            lbl,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            font_size::SMALLER,
+            act,
+            if act { palette.on_primary } else { palette.on_surface },
+            opacity,
+            0.5,
+        );
+    }
+    y += 42.0;
+
+    // Transparency / Opacity Slider (`25% .. 100%`)
+    let pct_val = (cfg.appearance.opacity * 100.0).round() as u8;
+    fonts.draw_text(canvas, "Transparency / Opacity", ix, y, iw - 48.0, 18.0, font_size::SMALLER, true, palette.on_surface_variant, opacity, 0.0);
+    fonts.draw_text(canvas, &format!("{pct_val}%"), ix, y, iw, 18.0, font_size::SMALLER, true, palette.primary, opacity, 1.0);
+    y += 22.0;
+
+    let op_slider = Rect { x: ix, y, w: iw, h: 24.0 };
+    register_hit(island, InteractiveId::SliderOpacity, op_slider, 12.0);
+    draw_sdf_rect(canvas, op_slider.x, op_slider.y, op_slider.w, op_slider.h, [12.0; 4], palette.surface_container_highest, transparent, 0.0, opacity);
+    let op_norm = ((cfg.appearance.opacity - 0.25) / 0.75).clamp(0.0, 1.0);
+    let op_fill = (op_slider.w * op_norm).max(24.0);
+    draw_sdf_rect(canvas, op_slider.x, op_slider.y, op_fill.min(op_slider.w), op_slider.h, [12.0; 4], palette.primary, transparent, 0.0, opacity);
+    y += 30.0;
+
+    // Quick Opacity Preset Chips (50%, 63% Noctalia, 80%, 100%)
+    let presets: [(u8, &str); 4] = [(50, "50%"), (63, "63%"), (80, "80%"), (100, "100%")];
+    let pw = (iw - 18.0) / 4.0;
+    for (i, (p, lbl)) in presets.iter().enumerate() {
+        let pr = Rect { x: ix + i as f32 * (pw + 6.0), y, w: pw, h: 24.0 };
+        register_hit(island, InteractiveId::OpacityPreset(*p), pr, 12.0);
+        let is_cur = (pct_val as i32 - *p as i32).abs() <= 1;
+        draw_sdf_rect(
+            canvas,
+            pr.x,
+            pr.y,
+            pr.w,
+            pr.h,
+            [12.0; 4],
+            if is_cur { palette.secondary_container } else { palette.surface_container_high },
+            transparent,
+            0.0,
+            opacity,
+        );
+        draw_state_layer_hover(canvas, island, InteractiveId::OpacityPreset(*p), pr, 12.0, palette.primary, opacity);
+        fonts.draw_text(canvas, lbl, pr.x, pr.y, pr.w, pr.h, 11.0, is_cur, if is_cur { palette.primary } else { palette.on_surface_variant }, opacity, 0.5);
+    }
+    y += 30.0;
+
+    // Corner Rounding Slider (`0 .. 36px` — 0px makes EVERY button & square a crisp rectangle!)
+    let rnd_px = cfg.appearance.rounding.round() as u32;
+    let rnd_txt = if rnd_px == 0 { "0px (Rect)".into() } else { format!("{rnd_px}px") };
+    fonts.draw_text(canvas, "Corner Rounding", ix, y, iw - 74.0, 18.0, font_size::SMALLER, true, palette.on_surface_variant, opacity, 0.0);
+    fonts.draw_text(canvas, &rnd_txt, ix, y, iw, 18.0, font_size::SMALLER, true, palette.secondary, opacity, 1.0);
+    y += 20.0;
+
+    let rnd_slider = Rect { x: ix, y, w: iw, h: 22.0 };
+    register_hit(island, InteractiveId::SliderRounding, rnd_slider, 11.0);
+    draw_sdf_rect(canvas, rnd_slider.x, rnd_slider.y, rnd_slider.w, rnd_slider.h, [11.0; 4], palette.surface_container_highest, transparent, 0.0, opacity);
+    let r_norm = (cfg.appearance.rounding / 36.0).clamp(0.0, 1.0);
+    let r_fill = if r_norm <= 0.005 { 0.0 } else { (rnd_slider.w * r_norm).max(16.0) };
+    if r_fill > 0.5 {
+        draw_sdf_rect(canvas, rnd_slider.x, rnd_slider.y, r_fill.min(rnd_slider.w), rnd_slider.h, [11.0; 4], palette.secondary, transparent, 0.0, opacity);
+    }
+    y += 30.0;
+
+    // iOS Mode Top Edge Offset Slider (`0 .. 48px`)
+    let top_px = cfg.appearance.ios_top_offset.round() as u32;
+    fonts.draw_text(canvas, "Top Edge Offset (iOS)", ix, y, iw - 54.0, 18.0, font_size::SMALLER, true, palette.on_surface_variant, opacity, 0.0);
+    fonts.draw_text(canvas, &format!("{top_px}px"), ix, y, iw, 18.0, font_size::SMALLER, true, palette.tertiary, opacity, 1.0);
+    y += 20.0;
+
+    let off_slider = Rect { x: ix, y, w: iw, h: 22.0 };
+    register_hit(island, InteractiveId::SliderTopOffset, off_slider, 11.0);
+    draw_sdf_rect(canvas, off_slider.x, off_slider.y, off_slider.w, off_slider.h, [11.0; 4], palette.surface_container_highest, transparent, 0.0, opacity);
+    let o_norm = (cfg.appearance.ios_top_offset / 48.0).clamp(0.0, 1.0);
+    let o_fill = if o_norm <= 0.005 { 0.0 } else { (off_slider.w * o_norm).max(16.0) };
+    if o_fill > 0.5 {
+        draw_sdf_rect(canvas, off_slider.x, off_slider.y, o_fill.min(off_slider.w), off_slider.h, [11.0; 4], palette.tertiary, transparent, 0.0, opacity);
+    }
+
+    // Right Card: Toggle Switches + Sync Noctalia Button
+    let right_card = Rect { x: rx, y: body.y, w: right_w, h: body.h };
+    draw_sdf_rect(
+        canvas,
+        right_card.x,
+        right_card.y,
+        right_card.w,
+        right_card.h,
+        [rounding::EXTRA_LARGE; 4],
+        palette.surface_container,
+        transparent,
+        0.0,
+        opacity,
+    );
+
+    let r_ix = right_card.x + pad;
+    let r_iw = right_card.w - pad * 2.0;
+    let rows = [
+        (InteractiveId::ToggleTranslucentCards, "Frosted Glass Cards", cfg.appearance.translucent_cards),
+        (InteractiveId::ToggleHoverOpen, "Hover to Open", cfg.trigger.show_on_hover),
+        (InteractiveId::ToggleIgnoreBrowsers, "Ignore Browser (YT)", cfg.media.ignore_browsers),
+        (InteractiveId::Toggle12hClock, "12-Hour Clock", cfg.appearance.twelve_hour_clock),
+    ];
+
+    let mut ry = right_card.y + 10.0;
+    for (id, label, checked) in rows {
+        let row_r = Rect { x: r_ix, y: ry, w: r_iw, h: 32.0 };
+        register_hit(island, id, row_r, rounding::MEDIUM);
+        draw_state_layer_hover(canvas, island, id, row_r, rounding::MEDIUM, palette.on_surface, opacity);
+        fonts.draw_text(canvas, label, row_r.x + 4.0, row_r.y, row_r.w - 52.0, row_r.h, font_size::SMALLER, false, palette.on_surface, opacity, 0.0);
+
+        let sw_w = 40.0;
+        let sw_h = 22.0;
+        let sw_x = row_r.x + row_r.w - sw_w - 2.0;
+        let sw_y = row_r.y + (row_r.h - sw_h) * 0.5;
+        draw_sdf_rect(
+            canvas,
+            sw_x,
+            sw_y,
+            sw_w,
+            sw_h,
+            [sw_h * 0.5; 4],
+            if checked { palette.primary } else { palette.surface_container_highest },
+            palette.outline,
+            if checked { 0.0 } else { 1.2 },
+            opacity,
+        );
+        let t_r = if checked { 7.5 } else { 6.0 };
+        let t_cx = if checked { sw_x + sw_w - 11.0 } else { sw_x + 11.0 };
+        draw_sdf_rect(canvas, t_cx - t_r, sw_y + sw_h * 0.5 - t_r, t_r * 2.0, t_r * 2.0, [t_r; 4], if checked { palette.on_primary } else { palette.outline }, transparent, 0.0, opacity);
+        ry += 34.0;
+    }
+
+    // MPRIS Source Switcher Button
+    let src_r = Rect {
+        x: r_ix,
+        y: right_card.y + right_card.h - 82.0,
+        w: r_iw,
+        h: 32.0,
+    };
+    let src_txt = format!("Media: {}", sys.dash.mpris_badge_label(&cfg.media.preferred_player));
+    register_hit(island, InteractiveId::CycleMprisSource, src_r, 16.0);
+    draw_sdf_rect(canvas, src_r.x, src_r.y, src_r.w, src_r.h, [16.0; 4], palette.secondary_container, transparent, 0.0, opacity);
+    draw_state_layer_hover(canvas, island, InteractiveId::CycleMprisSource, src_r, 16.0, palette.primary, opacity);
+    fonts.draw_text(canvas, &src_txt, src_r.x + 10.0, src_r.y, src_r.w - 20.0, src_r.h, font_size::SMALLER, true, palette.on_primary_container, opacity, 0.5);
+
+    // Bottom Sync Noctalia Theme Button
+    let sync_r = Rect {
+        x: r_ix,
+        y: right_card.y + right_card.h - 44.0,
+        w: r_iw,
+        h: 32.0,
+    };
+    register_hit(island, InteractiveId::SyncNoctaliaNow, sync_r, 16.0);
+    draw_sdf_rect(canvas, sync_r.x, sync_r.y, sync_r.w, sync_r.h, [16.0; 4], palette.primary_container, transparent, 0.0, opacity);
+    draw_state_layer_hover(canvas, island, InteractiveId::SyncNoctaliaNow, sync_r, 16.0, palette.primary, opacity);
+    fonts.draw_text(canvas, "Sync Noctalia Colors", sync_r.x, sync_r.y, sync_r.w, sync_r.h, font_size::SMALLER, true, palette.on_primary_container, opacity, 0.5);
+}
