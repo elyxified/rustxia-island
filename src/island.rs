@@ -9,6 +9,35 @@ use crate::tokens::{
     dashboard, durations, font_size, padding, rounding, spacing, AnimValue, CurveKind, SpringValue,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondaryActivity {
+    Recording,
+    Timer,
+    Shelf,
+    IdleInhibit,
+}
+
+/// Cached word-wrapped lyric run so 60 FPS lyrics never re-allocate strings per frame.
+#[derive(Debug, Clone)]
+pub struct CachedWrappedRun {
+    pub syl_idx: Option<usize>,
+    pub is_background: bool,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedWrappedRow {
+    pub runs: Vec<CachedWrappedRun>,
+}
+
+pub struct LyricsWrapCache {
+    pub version: u64,
+    pub active_idx: usize,
+    pub inner_w_px: i32,
+    pub layouts: Vec<(usize, Vec<CachedWrappedRow>, f32, f32)>,
+    pub active_center_y: f32,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Rect {
     pub x: f32,
@@ -78,6 +107,23 @@ impl IosActivitySnapshot {
             || self.shelf_non_empty
             || self.idle_inhibit
             || self.has_osd
+    }
+
+    pub fn active_secondaries(&self) -> Vec<SecondaryActivity> {
+        let mut out = Vec::with_capacity(4);
+        if self.recording {
+            out.push(SecondaryActivity::Recording);
+        }
+        if self.timer_active {
+            out.push(SecondaryActivity::Timer);
+        }
+        if self.shelf_non_empty {
+            out.push(SecondaryActivity::Shelf);
+        }
+        if self.idle_inhibit {
+            out.push(SecondaryActivity::IdleInhibit);
+        }
+        out
     }
 }
 
@@ -233,8 +279,14 @@ pub struct IslandState {
     pub mem_anim: AnimValue,
     pub storage_anim: AnimValue,
 
+    pub ios_lyrics_mode: bool,
+    pub manual_hidden: bool,
+    pub active_secondary_idx: usize,
+    pub last_scroll_toggle: Option<Instant>,
+
     pub lyrics_scroll_y: f32,
     pub lyrics_scroll_initialized: bool,
+    pub lyrics_wrap_cache: Option<LyricsWrapCache>,
 }
 
 impl IslandState {
@@ -282,8 +334,13 @@ impl IslandState {
             cpu_anim: AnimValue::new(0.0, durations::NORMAL, CurveKind::Emphasized),
             mem_anim: AnimValue::new(0.0, durations::NORMAL, CurveKind::Emphasized),
             storage_anim: AnimValue::new(0.0, durations::NORMAL, CurveKind::Emphasized),
+            ios_lyrics_mode: false,
+            manual_hidden: false,
+            active_secondary_idx: 0,
+            last_scroll_toggle: None,
             lyrics_scroll_y: 0.0,
             lyrics_scroll_initialized: false,
+            lyrics_wrap_cache: None,
         }
     }
 
@@ -338,7 +395,9 @@ impl IslandState {
         // 2. Hidden in fullscreen if `hide_in_fullscreen` is on (unless user intentionally wakes it!).
         // 3. Hidden when completely idle for `auto_hide_delay_secs` if `smart_auto_hide` is on.
         let user_woke = expanded || act.pointer_engaged || act.hovering_wake;
-        let want_visible = if user_woke || act.has_osd {
+        let want_visible = if self.manual_hidden {
+            false
+        } else if user_woke || act.has_osd {
             true
         } else if cfg.trigger.hide_in_fullscreen && act.fullscreen_active {
             false
@@ -377,28 +436,60 @@ impl IslandState {
             tab.expanded_size()
         } else if act.has_osd {
             (274.0, 40.0)
-        } else if act.has_media {
-            // Smoothly stretches wider on hover to reveal inline ⏮ ⏯ ⏭ ⤢ Smart Buttons!
+        } else if self.ios_lyrics_mode && act.has_media {
+            // One-Line Glowing Lyrics Pill: spacious for full lyric line, stretches on hover for [⏮ ⏯ ⏭]
             if want_pill_hover {
-                (356.0, 42.0)
+                (520.0, 44.0)
+            } else {
+                (452.0, 40.0)
+            }
+        } else if act.has_media {
+            // Compact media pill: smoothly stretches on hover for [⏮ ⏯ ⏭] smart controls
+            if want_pill_hover {
+                (332.0, 42.0)
             } else {
                 (292.0, 38.0)
             }
         } else if act.recording || act.timer_active || act.shelf_non_empty {
             if want_pill_hover {
-                (276.0, 40.0)
+                (252.0, 40.0)
             } else {
-                (218.0, 36.0)
+                (216.0, 36.0)
             }
         } else if want_pill_hover {
-            // Idle pill expands slightly on hover to reveal Quick Launch smart buttons (Timer / Shot / Gear / Expand)
-            (256.0, 40.0)
+            (236.0, 40.0)
         } else {
             (176.0, 34.0)
         };
 
         self.width.set_target(tw, now, scale);
         self.height.set_target(th, now, scale);
+    }
+
+    pub fn cycle_secondary(&mut self, delta: isize, count: usize, now: Instant, cfg: &Config) {
+        if count < 2 {
+            return;
+        }
+        let next = ((self.active_secondary_idx as isize + delta).rem_euclid(count as isize)) as usize;
+        self.active_secondary_idx = next;
+        // Subtle wave pulse so switching between Pomodoro <-> Recording feels physical!
+        let cur_sep = self.bubble_sep.value();
+        self.bubble_sep.set_immediate((cur_sep - 0.14).max(0.2));
+        self.bubble_sep.set_target(1.0, now, cfg.appearance.anim_scale);
+        self.last_awake_at = now;
+    }
+
+    pub fn set_manual_hidden(&mut self, hidden: bool, now: Instant, cfg: &Config) {
+        self.manual_hidden = hidden;
+        if hidden {
+            self.is_open = false;
+            self.ios_expand.set_target(0.0, now, cfg.appearance.anim_scale);
+            self.ios_visibility.set_target(0.0, now, cfg.appearance.anim_scale);
+            self.offset_scale.set_target(1.0, now, cfg.appearance.anim_scale);
+        } else {
+            self.last_awake_at = now;
+            self.ios_visibility.set_target(1.0, now, cfg.appearance.anim_scale);
+        }
     }
 
     pub fn set_open(&mut self, open: bool, now: Instant, cfg: &Config) {
@@ -713,6 +804,10 @@ impl IslandState {
 
     pub fn input_region(&self, surface_w: f32, surface_h: f32, cfg: &Config) -> (i32, i32, i32, i32) {
         if cfg.mode.style == IslandMode::DynamicIsland {
+            // When manually hidden via IPC, leave zero input region (100% click-through!)
+            if self.manual_hidden && self.ios_visibility.value() <= 0.02 {
+                return (0, 0, 0, 0);
+            }
             // When smart-hidden, keep a sleek centered top-edge wake strip so hovering top-center glides it down!
             if self.ios_visibility.value() <= 0.05 {
                 let wake_w = 240.0_f32.min(surface_w);

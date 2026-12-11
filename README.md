@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://github.com/elyxified/rustxia-island/releases">
-    <img src="https://img.shields.io/badge/version-0.6.0-ff8fa3?style=for-the-badge" alt="Version 0.6.0" />
+    <img src="https://img.shields.io/badge/version-0.7.0-ff8fa3?style=for-the-badge" alt="Version 0.7.0" />
   </a>
   <img src="https://img.shields.io/badge/Rust-2021-dea584?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" />
   <img src="https://img.shields.io/badge/Wayland-Layer--Shell-ffbc00?style=for-the-badge&logo=wayland&logoColor=black" alt="Wayland Layer-Shell" />
@@ -174,6 +174,7 @@ Bind any subcommand in Hyprland, Niri, Sway, or KDE Shortcuts:
 | `rustxia-island toggle` | Expand / collapse the island |
 | `rustxia-island open [tab]` | Open directly to `dash`, `media`, `performance`, `utilities`, `shelf`, `tools`, or `settings` |
 | `rustxia-island close` | Collapse / close on all monitors |
+| `rustxia-island toggle-hide` | Toggle manual hide/show of the iOS Dynamic Island (also `hide` / `show`) |
 | `rustxia-island mode <ios\|caelestia\|toggle>` | Switch live between iOS Dynamic Island and Caelestia Dashboard |
 | `rustxia-island settings` | Open the live in-island Settings panel |
 | `rustxia-island opacity <25..100>` | Set transparency live (e.g. `rustxia-island opacity 63`) |

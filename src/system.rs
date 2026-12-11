@@ -277,6 +277,7 @@ pub struct SystemBackend {
     prev_cpu: Option<(u64, u64)>,
     prev_net: Option<(u64, u64, Instant)>,
     last_dash_poll: Instant,
+    last_storage_poll: Instant,
     last_utils_poll: Instant,
     inhibit_child: Option<Child>,
     shared_rec: Arc<Mutex<SharedRecorder>>,
@@ -303,6 +304,7 @@ impl SystemBackend {
             prev_cpu: read_cpu_ticks(),
             prev_net: read_net_bytes().map(|(rx, tx)| (rx, tx, Instant::now())),
             last_dash_poll: Instant::now() - Duration::from_secs(10),
+            last_storage_poll: Instant::now() - Duration::from_secs(30),
             last_utils_poll: Instant::now() - Duration::from_secs(10),
             inhibit_child: None,
             shared_rec: Arc::new(Mutex::new(SharedRecorder {
@@ -372,8 +374,9 @@ impl SystemBackend {
         cells
     }
 
-    /// Non-blocking 1 Hz telemetry poll: syncs latest background snapshot without stalling 60 FPS frames.
-    pub fn poll_dash_if_due(&mut self) -> bool {
+    /// Non-blocking telemetry poll: syncs latest background snapshot without stalling 60 FPS frames.
+    /// When `need_hw_stats` is false (iOS pill mode), skips `/proc` & `df` completely to minimize CPU!
+    pub fn poll_dash_if_due(&mut self, need_hw_stats: bool, interval_ms: u64) -> bool {
         let mut updated = false;
         if let Ok(mut bg) = self.bg_dash.lock() {
             if let Some(snap) = bg.take() {
@@ -433,13 +436,13 @@ impl SystemBackend {
             }
         }
 
-        if self.last_dash_poll.elapsed() < Duration::from_millis(650) {
+        if self.last_dash_poll.elapsed() < Duration::from_millis(interval_ms) {
             return updated;
         }
 
-        // Fast in-process /proc & /sys reads (< 0.15 ms total, zero forks!)
         let now = Instant::now();
         self.last_dash_poll = now;
+        if need_hw_stats {
         self.dash.uptime_short = read_uptime_short();
         if let Some((idle, total)) = read_cpu_ticks() {
             if let Some((prev_idle, prev_total)) = self.prev_cpu {
@@ -479,8 +482,19 @@ impl SystemBackend {
             self.prev_net = Some((rx, tx, now));
         }
         poll_battery(&mut self.dash);
+        }
 
-        // Spawn non-blocking background fetch for subprocesses (`playerctl` + `df`)
+        let need_df = need_hw_stats && self.last_storage_poll.elapsed() >= Duration::from_secs(15);
+        if need_df {
+            self.last_storage_poll = now;
+        }
+        let prev_storage = (
+            self.dash.storage_pct,
+            self.dash.storage_used_gib,
+            self.dash.storage_total_gib,
+        );
+
+        // Spawn non-blocking background fetch: single `playerctl -a` + zero-fork sysfs brightness!
         if !self.bg_dash_busy.swap(true, std::sync::atomic::Ordering::SeqCst) {
             let slot = Arc::clone(&self.bg_dash);
             let osd_slot = Arc::clone(&self.bg_osd);
@@ -491,10 +505,16 @@ impl SystemBackend {
                 .name("rustxia-dash-poll".into())
                 .spawn(move || {
                     let mut tmp = DashTelemetry::default();
-                    let (sp, su, st) = read_storage_stats();
-                    tmp.storage_pct = sp;
-                    tmp.storage_used_gib = su;
-                    tmp.storage_total_gib = st;
+                    if need_df {
+                        let (sp, su, st) = read_storage_stats();
+                        tmp.storage_pct = sp;
+                        tmp.storage_used_gib = su;
+                        tmp.storage_total_gib = st;
+                    } else {
+                        tmp.storage_pct = prev_storage.0;
+                        tmp.storage_used_gib = prev_storage.1;
+                        tmp.storage_total_gib = prev_storage.2;
+                    }
                     poll_mpris(&mut tmp, &pref, ign_br);
                     let vol = read_volume_quick();
                     let bri = read_brightness_quick();
@@ -1663,126 +1683,132 @@ pub fn list_mpris_players() -> Vec<String> {
         .collect()
 }
 
-fn query_player_status(player: &str) -> String {
-    Command::new("playerctl")
-        .args(["-p", player, "status"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+struct MprisEntry {
+    player: String,
+    status: String,
+    title: String,
+    artist: String,
+    album: String,
+    art_url: String,
+    pos_sec: f64,
+    len_sec: f64,
 }
 
-fn resolve_mpris_player(players: &[String], preferred: &str, ignore_browsers: bool) -> Option<String> {
-    if players.is_empty() {
-        return None;
-    }
-
-    let pref = preferred.trim();
-    if !pref.is_empty() && !pref.eq_ignore_ascii_case("auto") {
-        let pref_l = pref.to_ascii_lowercase();
-        if let Some(exact) = players.iter().find(|p| p.to_ascii_lowercase() == pref_l) {
-            return Some(exact.clone());
-        }
-        if let Some(prefix) = players
-            .iter()
-            .find(|p| p.to_ascii_lowercase().starts_with(&pref_l) || p.to_ascii_lowercase().contains(&pref_l))
-        {
-            return Some(prefix.clone());
-        }
-        // Locked player isn't running right now -> show idle instead of getting hijacked by YouTube!
-        return None;
-    }
-
-    // Auto mode: filter out browsers if ignore_browsers is enabled
-    let pool: Vec<&String> = players
-        .iter()
-        .filter(|p| !ignore_browsers || !is_browser_player(p))
-        .collect();
-    if pool.is_empty() {
-        return None;
-    }
-
-    // 1. Prefer a dedicated music app that is actively Playing
-    for p in &pool {
-        if is_dedicated_music_player(p) && query_player_status(p).eq_ignore_ascii_case("Playing") {
-            return Some((*p).clone());
-        }
-    }
-    // 2. Otherwise any player actively Playing
-    for p in &pool {
-        if query_player_status(p).eq_ignore_ascii_case("Playing") {
-            return Some((*p).clone());
-        }
-    }
-    // 3. Otherwise a dedicated music app even if Paused (beats paused YouTube tabs!)
-    for p in &pool {
-        if is_dedicated_music_player(p) {
-            return Some((*p).clone());
-        }
-    }
-    Some(pool[0].clone())
-}
-
+/// Queries ALL active MPRIS players, statuses, and metadata in ONE single `playerctl -a` subprocess
+/// instead of spawning 4-6 separate processes per poll!
 fn poll_mpris(dash: &mut DashTelemetry, preferred: &str, ignore_browsers: bool) {
-    let players = list_mpris_players();
-    dash.mpris_players = players.clone();
-
-    let Some(target) = resolve_mpris_player(&players, preferred, ignore_browsers) else {
-        clear_media(dash);
-        return;
-    };
-
     let Ok(out) = Command::new("playerctl")
         .args([
-            "-p",
-            &target,
+            "-a",
             "metadata",
             "--format",
-            "{{status}}\t{{title}}\t{{artist}}\t{{album}}\t{{mpris:artUrl}}\t{{position}}\t{{mpris:length}}",
+            "{{playerInstance}}\t{{status}}\t{{title}}\t{{artist}}\t{{album}}\t{{mpris:artUrl}}\t{{position}}\t{{mpris:length}}",
         ])
         .output()
     else {
+        dash.mpris_players.clear();
         clear_media(dash);
         return;
     };
 
     if !out.status.success() {
+        dash.mpris_players.clear();
         clear_media(dash);
         return;
     }
 
-    let line = String::from_utf8_lossy(&out.stdout);
-    let parts: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
-    if parts.len() >= 5 {
-        dash.active_mpris_player = target;
-        dash.media_playing = parts[0].eq_ignore_ascii_case("Playing");
-        dash.media_title = if parts[1].is_empty() {
-            "Unknown Title".into()
-        } else {
-            parts[1].to_string()
-        };
-        dash.media_artist = if parts[2].is_empty() {
-            "Unknown Artist".into()
-        } else {
-            parts[2].to_string()
-        };
-        dash.media_album = parts[3].to_string();
-        dash.media_art_url = parts[4].to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut entries: Vec<MprisEntry> = Vec::new();
+    let mut players: Vec<String> = Vec::new();
 
-        let pos_us = parts.get(5).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-        let len_us = parts.get(6).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-        dash.media_pos_sec = pos_us / 1_000_000.0;
-        dash.media_len_sec = len_us / 1_000_000.0;
-        dash.media_progress = if dash.media_len_sec > 0.0 {
-            (dash.media_pos_sec / dash.media_len_sec).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        dash.media_polled_at = Instant::now();
-    } else {
-        clear_media(dash);
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let player = parts[0].trim().to_string();
+        if player.is_empty() {
+            continue;
+        }
+        if !players.iter().any(|p| p == &player) {
+            players.push(player.clone());
+        }
+        let pos_us = parts.get(6).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        let len_us = parts.get(7).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+        entries.push(MprisEntry {
+            player,
+            status: parts[1].trim().to_string(),
+            title: parts[2].to_string(),
+            artist: parts[3].to_string(),
+            album: parts[4].to_string(),
+            art_url: parts[5].to_string(),
+            pos_sec: pos_us / 1_000_000.0,
+            len_sec: len_us / 1_000_000.0,
+        });
     }
+
+    dash.mpris_players = players;
+    if entries.is_empty() {
+        clear_media(dash);
+        return;
+    }
+
+    let pref = preferred.trim();
+    let chosen: Option<&MprisEntry> = if !pref.is_empty() && !pref.eq_ignore_ascii_case("auto") {
+        let pref_l = pref.to_ascii_lowercase();
+        entries
+            .iter()
+            .find(|e| e.player.to_ascii_lowercase() == pref_l)
+            .or_else(|| {
+                entries.iter().find(|e| {
+                    let pl = e.player.to_ascii_lowercase();
+                    pl.starts_with(&pref_l) || pl.contains(&pref_l)
+                })
+            })
+    } else {
+        let pool: Vec<&MprisEntry> = entries
+            .iter()
+            .filter(|e| !ignore_browsers || !is_browser_player(&e.player))
+            .collect();
+        if pool.is_empty() {
+            None
+        } else {
+            pool.iter()
+                .copied()
+                .find(|e| is_dedicated_music_player(&e.player) && e.status.eq_ignore_ascii_case("Playing"))
+                .or_else(|| pool.iter().copied().find(|e| e.status.eq_ignore_ascii_case("Playing")))
+                .or_else(|| pool.iter().copied().find(|e| is_dedicated_music_player(&e.player)))
+                .or_else(|| pool.first().copied())
+        }
+    };
+
+    let Some(e) = chosen else {
+        clear_media(dash);
+        return;
+    };
+
+    dash.active_mpris_player = e.player.clone();
+    dash.media_playing = e.status.eq_ignore_ascii_case("Playing");
+    dash.media_title = if e.title.is_empty() {
+        "Unknown Title".into()
+    } else {
+        e.title.clone()
+    };
+    dash.media_artist = if e.artist.is_empty() {
+        "Unknown Artist".into()
+    } else {
+        e.artist.clone()
+    };
+    dash.media_album = e.album.clone();
+    dash.media_art_url = e.art_url.clone();
+    dash.media_pos_sec = e.pos_sec;
+    dash.media_len_sec = e.len_sec;
+    dash.media_progress = if e.len_sec > 0.0 {
+        (e.pos_sec / e.len_sec).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    dash.media_polled_at = Instant::now();
 }
 
 fn clear_media(dash: &mut DashTelemetry) {
@@ -1815,19 +1841,24 @@ fn read_volume_quick() -> Option<(f32, bool)> {
     Some((val, muted))
 }
 
+/// Reads screen brightness directly from `/sys/class/backlight` (0 forks, ~10us!).
 fn read_brightness_quick() -> Option<f32> {
-    let cur = Command::new("brightnessctl").arg("g").output().ok()?;
-    let max = Command::new("brightnessctl").arg("m").output().ok()?;
-    if !cur.status.success() || !max.status.success() {
-        return None;
+    if let Ok(entries) = fs::read_dir("/sys/class/backlight") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let (Ok(cur_s), Ok(max_s)) = (
+                fs::read_to_string(p.join("brightness")),
+                fs::read_to_string(p.join("max_brightness")),
+            ) {
+                if let (Ok(c), Ok(m)) = (cur_s.trim().parse::<f32>(), max_s.trim().parse::<f32>()) {
+                    if m > 0.0 {
+                        return Some((c / m).clamp(0.02, 1.0));
+                    }
+                }
+            }
+        }
     }
-    let c = String::from_utf8_lossy(&cur.stdout).trim().parse::<f32>().ok()?;
-    let m = String::from_utf8_lossy(&max.stdout)
-        .trim()
-        .parse::<f32>()
-        .ok()?
-        .max(1.0);
-    Some((c / m).clamp(0.02, 1.0))
+    None
 }
 
 /// Checks if the focused window is fullscreen on Hyprland or Niri (runs off the UI thread).

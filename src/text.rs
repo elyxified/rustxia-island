@@ -104,6 +104,10 @@ impl FontEngine {
         let px = px_size.max(6.0);
         let key = Self::glyph_key(ch, px, bold);
         if !self.cache.contains_key(&key) {
+            if self.cache.len() >= 768 {
+                self.cache.clear();
+                self.glow_cache.clear();
+            }
             let font = if bold {
                 self.bold.as_ref().or(self.regular.as_ref())?
             } else {
@@ -128,6 +132,9 @@ impl FontEngine {
     fn ensure_glow(&mut self, key: GlyphKey, blur_radius: usize) -> Option<()> {
         if self.glow_cache.contains_key(&key) {
             return Some(());
+        }
+        if self.glow_cache.len() >= 384 {
+            self.glow_cache.clear();
         }
         let g = self.cache.get(&key)?;
         let r = blur_radius.clamp(2, 8);
@@ -328,6 +335,118 @@ impl FontEngine {
         advance_logical
     }
 
+
+    /// Draws a single glowing character clipped & smoothly faded along BOTH X (`clip_l..clip_r`)
+    /// and Y (`clip_t..clip_b`) — used by the iOS One-Line Glowing Lyrics pill!
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_glowing_char_xy(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        ch: char,
+        pen_x_logical: f32,
+        baseline_y_logical: f32,
+        size_px: f32,
+        bold: bool,
+        text_color: Rgba,
+        text_opacity: f32,
+        glow_color: Rgba,
+        glow_intensity: f32,
+        clip_l: f32,
+        clip_r: f32,
+        h_fade: f32,
+    ) -> f32 {
+        let scale = canvas.scale as f32;
+        let phys_size = size_px * scale;
+        let Some(key) = self.ensure_glyph(ch, phys_size, bold) else {
+            return size_px * 0.55;
+        };
+
+        let do_glow = glow_intensity > 0.01 && ch != ' ';
+        let blur_r = (4 * canvas.scale as usize).clamp(3, 7);
+        if do_glow {
+            let _ = self.ensure_glow(key, blur_r);
+        }
+
+        let Some(g) = self.cache.get(&key) else {
+            return size_px * 0.55;
+        };
+        let advance_logical = g.advance / scale;
+
+        // Early horizontal cull: skip rasterization completely if outside clip bounds
+        if pen_x_logical + advance_logical < clip_l - 8.0 || pen_x_logical > clip_r + 8.0 {
+            return advance_logical;
+        }
+
+        let pen_x = pen_x_logical * scale;
+        let baseline_y = baseline_y_logical * scale;
+        let gx = (pen_x + g.xmin as f32).round() as i32;
+        let gy = (baseline_y - g.height as f32 - g.ymin as f32).round() as i32;
+
+        let cl_px = (clip_l * scale).floor() as i32;
+        let cr_px = (clip_r * scale).ceil() as i32;
+        let hf_px = (h_fade * scale).max(1.0);
+
+        let hfade = |px: i32| -> f32 {
+            if px < cl_px || px >= cr_px {
+                return 0.0;
+            }
+            let d_l = (px - cl_px) as f32 / hf_px;
+            let d_r = (cr_px - px) as f32 / hf_px;
+            let t = d_l.min(d_r).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+
+        if do_glow {
+            if let Some(glow) = self.glow_cache.get(&key) {
+                let ox = gx - glow.pad;
+                let oy = gy - glow.pad;
+                for row in 0..glow.height {
+                    let py = oy + row as i32;
+                    if py < 0 || py >= canvas.height {
+                        continue;
+                    }
+                    let row_off = row * glow.width;
+                    for col in 0..glow.width {
+                        let cov = glow.bitmap[row_off + col];
+                        if cov == 0 {
+                            continue;
+                        }
+                        let px = ox + col as i32;
+                        if px < cl_px || px >= cr_px || px < 0 || px >= canvas.width {
+                            continue;
+                        }
+                        let a = (cov as f32 / 255.0) * glow_intensity * hfade(px);
+                        canvas.blend_glow_pixel(px, py, glow_color.r, glow_color.g, glow_color.b, a);
+                    }
+                }
+            }
+        }
+
+        if text_opacity > 0.002 {
+            for row in 0..g.height {
+                let py = gy + row as i32;
+                if py < 0 || py >= canvas.height {
+                    continue;
+                }
+                let row_off = row * g.width;
+                for col in 0..g.width {
+                    let cov = g.bitmap[row_off + col];
+                    if cov == 0 {
+                        continue;
+                    }
+                    let px = gx + col as i32;
+                    if px < cl_px || px >= cr_px || px < 0 || px >= canvas.width {
+                        continue;
+                    }
+                    let a = (cov as f32 / 255.0) * text_color.a * text_opacity * hfade(px);
+                    canvas.blend_rgba_pixel(px, py, text_color.r, text_color.g, text_color.b, a);
+                }
+            }
+        }
+
+        advance_logical
+    }
+
     /// Draws single-line text anchored at `(x, y)` where `y` is the top of the text box
     /// of height `line_height`. `align`: 0.0 = left, 0.5 = center, 1.0 = right.
     #[allow(clippy::too_many_arguments)]
@@ -351,36 +470,45 @@ impl FontEngine {
         let scale = canvas.scale as f32;
         let phys_size = size_px * scale;
 
-        let mut rendered = String::with_capacity(text.len());
-        let mut total_phys_w = 0.0;
         let max_phys_w = max_w * scale;
-        let ellipsis_w = self
-            .ensure_glyph('…', phys_size, bold)
-            .and_then(|k| self.cache.get(&k))
-            .map_or(phys_size * 0.6, |g| g.advance);
-
-        let chars: Vec<char> = text.chars().collect();
-        for (idx, &ch) in chars.iter().enumerate() {
-            let adv = self
+        let mut full_phys_w = 0.0_f32;
+        for ch in text.chars() {
+            full_phys_w += self
                 .ensure_glyph(ch, phys_size, bold)
                 .and_then(|k| self.cache.get(&k))
                 .map_or(phys_size * 0.55, |g| g.advance);
-            let remaining = chars.len() - idx - 1;
-            let reserve = if remaining > 0 { ellipsis_w } else { 0.0 };
-            if total_phys_w + adv + reserve > max_phys_w && !rendered.is_empty() {
-                rendered.push('…');
-                total_phys_w += ellipsis_w;
-                break;
-            }
-            rendered.push(ch);
-            total_phys_w += adv;
         }
+
+        let (draw_str, total_phys_w): (std::borrow::Cow<'_, str>, f32) = if full_phys_w <= max_phys_w {
+            (std::borrow::Cow::Borrowed(text), full_phys_w)
+        } else {
+            let ellipsis_w = self
+                .ensure_glyph('…', phys_size, bold)
+                .and_then(|k| self.cache.get(&k))
+                .map_or(phys_size * 0.6, |g| g.advance);
+            let mut rendered = String::with_capacity(text.len());
+            let mut w = 0.0_f32;
+            for ch in text.chars() {
+                let adv = self
+                    .ensure_glyph(ch, phys_size, bold)
+                    .and_then(|k| self.cache.get(&k))
+                    .map_or(phys_size * 0.55, |g| g.advance);
+                if w + adv + ellipsis_w > max_phys_w && !rendered.is_empty() {
+                    rendered.push('…');
+                    w += ellipsis_w;
+                    break;
+                }
+                rendered.push(ch);
+                w += adv;
+            }
+            (std::borrow::Cow::Owned(rendered), w)
+        };
 
         let start_x = x * scale + ((max_phys_w - total_phys_w).max(0.0)) * align.clamp(0.0, 1.0);
         let baseline_y = y * scale + line_height * scale * 0.5 + phys_size * 0.34;
 
         let mut pen_x = start_x;
-        for ch in rendered.chars() {
+        for ch in draw_str.chars() {
             let Some(key) = self.ensure_glyph(ch, phys_size, bold) else {
                 pen_x += phys_size * 0.55;
                 continue;

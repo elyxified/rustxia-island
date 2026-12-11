@@ -27,6 +27,13 @@ enum Commands {
     Open { tab: Option<String> },
     /// Collapse/close the island on all monitors
     Close,
+    /// Hide the iOS Dynamic Island completely until shown again
+    Hide,
+    /// Show the iOS Dynamic Island (cancels manual hide)
+    Show,
+    /// Toggle iOS Dynamic Island visibility (hide <-> show, ideal for keybinds)
+    #[command(alias = "toggle-visibility")]
+    ToggleHide,
     /// Switch active tab
     Tab { target: String },
     /// Switch between iOS Dynamic Island and Caelestia Dashboard (`ios` | `caelestia` | `toggle`)
@@ -105,6 +112,9 @@ pub fn run() -> Result<()> {
         Commands::Toggle => IpcCommand::Toggle,
         Commands::Open { tab } => IpcCommand::Open { tab },
         Commands::Close => IpcCommand::Close,
+        Commands::Hide => IpcCommand::Hide,
+        Commands::Show => IpcCommand::Show,
+        Commands::ToggleHide => IpcCommand::ToggleHide,
         Commands::Tab { target } => IpcCommand::Tab { target },
         Commands::Mode { style } => IpcCommand::Mode { style },
         Commands::Settings => IpcCommand::Settings,

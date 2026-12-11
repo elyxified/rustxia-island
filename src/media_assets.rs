@@ -1,24 +1,34 @@
-//! Lightweight background image fetcher & RGBA thumbnail cache (< 320 KB RAM total).
+//! Lightweight background image fetcher + pre-baked masked cover art cache.
 //!
-//! Handles:
-//! - MPRIS `mpris:artUrl` (`file://` and `https://` Spotify/YouTube thumbnails via `curl`)
-//! - User profile picture `~/.face`
+//! CPU/RAM optimization (v0.7.0):
+//! - Decodes covers at 192x192 (~144 KB RAM) and drops pixels when playback stops.
+//! - Pre-bakes masked premultiplied ARGB8888 textures (Cookie9Sided / RoundedRect / Circle)
+//!   ONCE per song/size/rounding so 60 FPS rendering does a pure integer scanline blit
+//!   instead of 33,000 `atan2 + cos + bilinear` evaluations every frame!
 
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use std::thread;
 
 use image::imageops::FilterType;
+
+use crate::blob::math::cpu_smoothstep;
+use crate::blob::sd_rounded_box4;
+use crate::shapes::M3ShapeKind;
+
+static ART_GEN: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct RgbaImage {
     pub width: u32,
     pub height: u32,
-    /// Straight RGBA8 pixels (`width * height * 4`).
     pub pixels: Vec<u8>,
 }
 
@@ -59,8 +69,29 @@ impl RgbaImage {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BakedMaskKind {
+    Circle,
+    Shape(M3ShapeKind),
+    RoundedRect { radius_tenths: u32 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BakedKey {
+    art_gen: u64,
+    phys_size: u32,
+    mask: BakedMaskKind,
+}
+
+/// Premultiplied ARGB8888 sprite baked at exact physical pixel size for ultra-fast 60 FPS blitting.
+pub struct BakedSprite {
+    pub size: u32,
+    pub argb: Vec<u32>,
+}
+
 struct SharedArt {
     url: String,
+    generation: u64,
     image: Option<Arc<RgbaImage>>,
 }
 
@@ -68,6 +99,8 @@ pub struct MediaAssets {
     face: Option<Arc<RgbaImage>>,
     art: Arc<Mutex<SharedArt>>,
     requested_url: String,
+    /// Small 2-slot pre-baked cache (compact pill thumbnail + expanded cover art)
+    baked_cache: Mutex<Vec<(BakedKey, Arc<BakedSprite>)>>,
 }
 
 impl MediaAssets {
@@ -75,16 +108,18 @@ impl MediaAssets {
         let face = dirs::home_dir()
             .map(|h| h.join(".face"))
             .filter(|p| p.exists())
-            .and_then(|p| decode_square_thumbnail(&p, 128))
+            .and_then(|p| decode_square_thumbnail(&p, 112))
             .map(Arc::new);
 
         Self {
             face,
             art: Arc::new(Mutex::new(SharedArt {
                 url: String::new(),
+                generation: 0,
                 image: None,
             })),
             requested_url: String::new(),
+            baked_cache: Mutex::new(Vec::with_capacity(2)),
         }
     }
 
@@ -96,7 +131,35 @@ impl MediaAssets {
         self.art.lock().ok().and_then(|g| g.image.clone())
     }
 
-    /// Triggers an async fetch/decode if `art_url` changed. Never blocks the UI thread.
+    /// Returns a pre-baked premultiplied ARGB8888 cover sprite, baking it ONCE per track/size/mask!
+    pub fn baked_cover(&self, phys_size: u32, mask: BakedMaskKind) -> Option<Arc<BakedSprite>> {
+        let (art_gen, img) = {
+            let g = self.art.lock().ok()?;
+            (g.generation, g.image.clone()?)
+        };
+        let sz = phys_size.clamp(8, 512);
+        let key = BakedKey {
+            art_gen,
+            phys_size: sz,
+            mask,
+        };
+
+        if let Ok(cache) = self.baked_cache.lock() {
+            if let Some((_, sprite)) = cache.iter().find(|(k, _)| *k == key) {
+                return Some(Arc::clone(sprite));
+            }
+        }
+
+        let sprite = Arc::new(bake_sprite(&img, sz, mask));
+        if let Ok(mut cache) = self.baked_cache.lock() {
+            if cache.len() >= 3 {
+                cache.remove(0);
+            }
+            cache.push((key, Arc::clone(&sprite)));
+        }
+        Some(sprite)
+    }
+
     pub fn update_art_url(&mut self, art_url: &str) {
         let clean = art_url.trim();
         if clean == self.requested_url {
@@ -107,7 +170,11 @@ impl MediaAssets {
         if clean.is_empty() {
             if let Ok(mut g) = self.art.lock() {
                 g.url.clear();
+                g.generation = ART_GEN.fetch_add(1, Ordering::Relaxed);
                 g.image = None;
+            }
+            if let Ok(mut c) = self.baked_cache.lock() {
+                c.clear();
             }
             return;
         }
@@ -115,15 +182,61 @@ impl MediaAssets {
         let url = clean.to_string();
         let shared = Arc::clone(&self.art);
         thread::Builder::new()
-            .name("island-art-fetch".into())
+            .name("rustxia-art-fetch".into())
             .spawn(move || {
-                let img = fetch_and_decode_art(&url, 220).map(Arc::new);
+                let img = fetch_and_decode_art(&url, 192).map(Arc::new);
                 if let Ok(mut g) = shared.lock() {
                     g.url = url;
+                    g.generation = ART_GEN.fetch_add(1, Ordering::Relaxed);
                     g.image = img;
                 }
             })
             .ok();
+    }
+}
+
+fn bake_sprite(img: &RgbaImage, phys_size: u32, mask: BakedMaskKind) -> BakedSprite {
+    let n = phys_size as usize;
+    let mut argb = vec![0u32; n * n];
+    let size_f = phys_size as f32;
+    let half = size_f * 0.5;
+    let aa = 0.65_f32;
+
+    for iy in 0..n {
+        let py = (iy as f32 + 0.5) - half;
+        let v = (iy as f32 + 0.5) / size_f;
+        let row = iy * n;
+        for ix in 0..n {
+            let px = (ix as f32 + 0.5) - half;
+            let d = match mask {
+                BakedMaskKind::Circle => px.hypot(py) - half,
+                BakedMaskKind::Shape(kind) => kind.sdf(px, py, half),
+                BakedMaskKind::RoundedRect { radius_tenths } => {
+                    let rad = (radius_tenths as f32 * 0.1).min(half);
+                    sd_rounded_box4(px, py, 0.0, 0.0, half, half, [rad; 4])
+                }
+            };
+            if d < aa {
+                let cov = if d <= -aa {
+                    1.0
+                } else {
+                    1.0 - cpu_smoothstep(-aa, aa, d)
+                };
+                let u = (ix as f32 + 0.5) / size_f;
+                let s = img.sample_bilinear(u, v);
+                let a = (s[3] * cov).clamp(0.0, 1.0);
+                let a8 = (a * 255.0 + 0.5) as u32;
+                let r8 = ((s[0] * a) * 255.0 + 0.5) as u32;
+                let g8 = ((s[1] * a) * 255.0 + 0.5) as u32;
+                let b8 = ((s[2] * a) * 255.0 + 0.5) as u32;
+                argb[row + ix] = (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;
+            }
+        }
+    }
+
+    BakedSprite {
+        size: phys_size,
+        argb,
     }
 }
 
@@ -158,7 +271,6 @@ fn fetch_and_decode_art(url: &str, target_size: u32) -> Option<RgbaImage> {
         return decode_square_thumbnail(&cache_path, target_size);
     }
 
-    // Direct filesystem path
     let p = PathBuf::from(url);
     if p.exists() {
         return decode_square_thumbnail(&p, target_size);
@@ -184,7 +296,7 @@ fn url_decode_minimal(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Ok(hex_str),) = (std::str::from_utf8(&bytes[i + 1..i + 3]),) {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
                 if let Ok(b) = u8::from_str_radix(hex_str, 16) {
                     out.push(b);
                     i += 3;

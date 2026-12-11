@@ -38,7 +38,7 @@ use smithay_client_toolkit::{
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
-        pointer::{PointerEvent, PointerEventKind, PointerHandler, BTN_LEFT, BTN_MIDDLE},
+        pointer::{PointerEvent, PointerEventKind, PointerHandler, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT},
         Capability, SeatHandler, SeatState,
     },
     shell::{
@@ -98,6 +98,10 @@ struct MonitorSurface {
     frame_pending: bool,
     needs_redraw: bool,
     last_input_region: Option<(i32, i32, i32, i32)>,
+    prev_dirty_1: Option<(i32, i32, i32, i32)>,
+    prev_dirty_2: Option<(i32, i32, i32, i32)>,
+    force_full_clear: u8,
+    committed_hidden: bool,
 
     island: IslandState,
     interaction: InteractionState,
@@ -123,6 +127,7 @@ impl MonitorSurface {
         if must_recreate {
             self.pool =
                 Some(SlotPool::new(frame_bytes * 2, shm).context("SlotPool::new failed")?);
+            self.force_full_clear = 2;
         }
         Ok(())
     }
@@ -135,7 +140,9 @@ impl MonitorSurface {
             return;
         }
         if let Ok(region) = Region::new(compositor) {
-            region.add(next.0, next.1, next.2, next.3);
+            if next.2 > 0 && next.3 > 0 {
+                region.add(next.0, next.1, next.2, next.3);
+            }
             self.layer
                 .wl_surface()
                 .set_input_region(Some(region.wl_region()));
@@ -238,6 +245,10 @@ impl AppState {
             frame_pending: false,
             needs_redraw: true,
             last_input_region: None,
+            prev_dirty_1: None,
+            prev_dirty_2: None,
+            force_full_clear: 2,
+            committed_hidden: false,
             island: IslandState::new(&self.config),
             interaction: InteractionState::default(),
             pool: None,
@@ -295,27 +306,34 @@ impl AppState {
         };
         self.cava.set_active(need_cava);
 
-        // Non-blocking background polling (always lightweight in iOS mode so music/OSD/fullscreen wakes seamlessly!)
+        // Non-blocking background polling:
+        // - In iOS mode: skip heavy `/proc` + `df` completely, throttle to 1200ms while hidden!
         if visible || is_ios {
             if is_ios {
-                let _ = self.sys.poll_dash_if_due();
+                let interval = if visible { 700 } else { 1250 };
+                let _ = self.sys.poll_dash_if_due(false, interval);
                 self.assets.update_art_url(&self.sys.dash.media_art_url);
-                if mon.island.is_open {
-                    if mon.island.ios_tab == IosTab::Media {
-                        self.lyrics.set_track(
-                            &self.sys.dash.media_artist,
-                            &self.sys.dash.media_title,
-                            &self.sys.dash.media_album,
-                            self.sys.dash.media_len_sec,
-                        );
-                    } else if mon.island.ios_tab == IosTab::Tools {
-                        self.sys.poll_utils_if_due();
+                let want_lyrics = (mon.island.is_open && mon.island.ios_tab == IosTab::Media)
+                    || (!mon.island.is_open && mon.island.ios_lyrics_mode && visible);
+                if want_lyrics {
+                    if self.lyrics.set_track(
+                        &self.sys.dash.media_artist,
+                        &self.sys.dash.media_title,
+                        &self.sys.dash.media_album,
+                        self.sys.dash.media_len_sec,
+                    ) {
+                        mon.island.lyrics_scroll_initialized = false;
+                        mon.island.lyrics_wrap_cache = None;
                     }
+                }
+                if mon.island.is_open && mon.island.ios_tab == IosTab::Tools {
+                    self.sys.poll_utils_if_due();
                 }
             } else {
                 match active_tab {
                     TabId::Dash | TabId::Media | TabId::Performance => {
-                        if self.sys.poll_dash_if_due() {
+                        let need_hw = matches!(active_tab, TabId::Dash | TabId::Performance);
+                        if self.sys.poll_dash_if_due(need_hw, 950) {
                             mon.island.cpu_anim.set_target(
                                 self.sys.dash.cpu_pct,
                                 now,
@@ -334,12 +352,15 @@ impl AppState {
                         }
                         self.assets.update_art_url(&self.sys.dash.media_art_url);
                         if active_tab == TabId::Media {
-                            self.lyrics.set_track(
+                            if self.lyrics.set_track(
                                 &self.sys.dash.media_artist,
                                 &self.sys.dash.media_title,
                                 &self.sys.dash.media_album,
                                 self.sys.dash.media_len_sec,
-                            );
+                            ) {
+                                mon.island.lyrics_scroll_initialized = false;
+                                mon.island.lyrics_wrap_cache = None;
+                            }
                         }
                     }
                     TabId::Utilities => {
@@ -390,6 +411,14 @@ impl AppState {
         mon.island.update(now, &self.config);
         mon.update_input_region(&self.compositor_state, &self.config);
 
+        let now_visible = mon.island.is_visible(&self.config);
+        let border_mode = !is_ios && self.config.appearance.border_thickness > 0.5;
+        if !now_visible && !border_mode && !mon.island.is_animating() && mon.committed_hidden {
+            mon.needs_redraw = false;
+            mon.frame_pending = false;
+            return;
+        }
+
         let scale = mon.scale.max(1);
         let phys_w = (mon.width as i32 * scale).max(1);
         let phys_h = (mon.height as i32 * scale).max(1);
@@ -412,12 +441,22 @@ impl AppState {
                 }
             };
 
+        // Compute double-buffer-safe clear rect: union of last 2 frames' dirty rects!
+        let clear_rect = if mon.force_full_clear > 0 {
+            mon.force_full_clear -= 1;
+            None
+        } else {
+            union_rect(mon.prev_dirty_1, mon.prev_dirty_2)
+                .map(|(x0, y0, x1, y1)| ((x0 - 4).max(0), (y0 - 4).max(0), (x1 + 4).min(phys_w), (y1 + 4).min(phys_h)))
+        };
+
         let mut canvas = Canvas::new(raw_bytes, phys_w, phys_h, scale, self.config.round_scale());
         let elapsed_sec = self.started_at.elapsed().as_secs_f32();
-        render_island(
+        let curr_dirty = render_island(
             &mut canvas,
             logical_w,
             logical_h,
+            clear_rect,
             &mut mon.island,
             self.theme.palette(),
             &self.config,
@@ -432,17 +471,41 @@ impl AppState {
             elapsed_sec,
         );
 
+        let damage = if clear_rect.is_none() {
+            Some((0, 0, phys_w, phys_h))
+        } else {
+            union_rect(mon.prev_dirty_1, curr_dirty)
+        };
+        mon.prev_dirty_2 = mon.prev_dirty_1;
+        mon.prev_dirty_1 = curr_dirty;
+        mon.committed_hidden = curr_dirty.is_none() && !mon.island.is_animating();
+
         let wl_surf = mon.layer.wl_surface();
         wl_surf.set_buffer_scale(scale);
         if let Err(err) = buffer.attach_to(wl_surf) {
             warn!("SHM attach_to failed: {err:?}");
             return;
         }
-        wl_surf.damage_buffer(0, 0, phys_w, phys_h);
+        if let Some((dx0, dy0, dx1, dy1)) = damage {
+            let dw = (dx1 - dx0).max(1);
+            let dh = (dy1 - dy0).max(1);
+            wl_surf.damage_buffer(dx0, dy0, dw, dh);
+        }
 
-        let lyrics_active_60fps = (is_ios && mon.island.is_open && mon.island.ios_tab == IosTab::Media && self.sys.dash.media_playing)
-            || (!is_ios && visible && !mon.island.settings_open && active_tab == TabId::Media && (self.cava.is_active() || self.sys.dash.media_playing));
-        let compact_eq_anim = is_ios && visible && !mon.island.is_open && (self.sys.dash.media_playing || self.sys.utils.recording);
+        let lyrics_active_60fps = (is_ios
+            && now_visible
+            && ((mon.island.is_open && mon.island.ios_tab == IosTab::Media)
+                || (!mon.island.is_open && mon.island.ios_lyrics_mode))
+            && self.sys.dash.media_playing)
+            || (!is_ios
+                && now_visible
+                && !mon.island.settings_open
+                && active_tab == TabId::Media
+                && (self.cava.is_active() || self.sys.dash.media_playing));
+        let compact_eq_anim = is_ios
+            && now_visible
+            && !mon.island.is_open
+            && (self.sys.dash.media_playing || self.sys.utils.recording);
         let grace_pending = is_ios && mon.island.is_open && mon.interaction.ios_leave_grace_at.is_some();
         let keep_animating = mon.island.is_animating()
             || theme_anim
@@ -865,6 +928,49 @@ impl AppState {
                     message: "closed".into(),
                 }
             }
+            IpcCommand::Hide => {
+                for idx in 0..self.surfaces.len() {
+                    self.surfaces[idx].island.set_manual_hidden(true, now, &self.config);
+                    self.surfaces[idx].last_input_region = None;
+                    self.surfaces[idx].committed_hidden = false;
+                    self.schedule_redraw(idx, qh);
+                }
+                IpcResponse {
+                    ok: true,
+                    message: "hidden".into(),
+                }
+            }
+            IpcCommand::Show => {
+                for idx in 0..self.surfaces.len() {
+                    self.surfaces[idx].island.set_manual_hidden(false, now, &self.config);
+                    self.surfaces[idx].last_input_region = None;
+                    self.surfaces[idx].committed_hidden = false;
+                    self.schedule_redraw(idx, qh);
+                }
+                IpcResponse {
+                    ok: true,
+                    message: "shown".into(),
+                }
+            }
+            IpcCommand::ToggleHide => {
+                let next_hidden = self
+                    .surfaces
+                    .first()
+                    .map(|s| !s.island.manual_hidden)
+                    .unwrap_or(false);
+                for idx in 0..self.surfaces.len() {
+                    self.surfaces[idx]
+                        .island
+                        .set_manual_hidden(next_hidden, now, &self.config);
+                    self.surfaces[idx].last_input_region = None;
+                    self.surfaces[idx].committed_hidden = false;
+                    self.schedule_redraw(idx, qh);
+                }
+                IpcResponse {
+                    ok: true,
+                    message: if next_hidden { "hidden" } else { "shown" }.into(),
+                }
+            }
             IpcCommand::Tab { target } => {
                 if let Some(idx) = self.resolve_target_monitor_index() {
                     match target.to_ascii_lowercase().as_str() {
@@ -1246,8 +1352,11 @@ pub fn run_daemon() -> Result<()> {
             state.sys.sync_recorder_state();
 
             let is_ios = state.config.mode.style == IslandMode::DynamicIsland;
-            let ios_poll_changed = if is_ios {
-                state.sys.poll_dash_if_due()
+            let any_visible = state.surfaces.iter().any(|s| s.island.is_visible(&state.config));
+            let any_manual_hidden = state.surfaces.iter().all(|s| s.island.manual_hidden);
+            let ios_poll_changed = if is_ios && !any_manual_hidden {
+                let interval = if any_visible { 700 } else { 1250 };
+                state.sys.poll_dash_if_due(false, interval)
             } else {
                 false
             };
@@ -1266,11 +1375,22 @@ pub fn run_daemon() -> Result<()> {
             }
 
             for idx in 0..state.surfaces.len() {
-                if is_ios
+                let s = &state.surfaces[idx];
+                if s.island.manual_hidden && s.committed_hidden && !s.island.is_animating() {
+                    continue;
+                }
+                let need_wake_check = is_ios
+                    && (!s.committed_hidden
+                        || ios_poll_changed
+                        || timer_ticked
+                        || theme_changed
+                        || state.sys.dash.media_playing
+                        || state.sys.utils.recording
+                        || state.sys.active_osd_live().is_some());
+                if need_wake_check
                     || theme_changed
                     || timer_ticked
-                    || ios_poll_changed
-                    || state.surfaces[idx].island.is_visible(&state.config)
+                    || s.island.is_visible(&state.config)
                 {
                     state.schedule_redraw(idx, &qh_timer);
                 }
@@ -1280,7 +1400,7 @@ pub fn run_daemon() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to register 1Hz timer: {:?}", e))?;
 
     info!(
-        "rustxia-island v0.6.0 running (mode={}, opacity={}%)",
+        "rustxia-island v0.7.0 running (mode={}, opacity={}%)",
         app.config.mode.style.label(),
         (app.config.appearance.opacity * 100.0).round() as u8
     );
@@ -1291,6 +1411,23 @@ pub fn run_daemon() -> Result<()> {
 
     let _ = std::fs::remove_file(ipc::socket_path());
     Ok(())
+}
+
+
+fn union_rect(
+    a: Option<(i32, i32, i32, i32)>,
+    b: Option<(i32, i32, i32, i32)>,
+) -> Option<(i32, i32, i32, i32)> {
+    match (a, b) {
+        (Some(ra), Some(rb)) => Some((
+            ra.0.min(rb.0),
+            ra.1.min(rb.1),
+            ra.2.max(rb.2),
+            ra.3.max(rb.3),
+        )),
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
 }
 
 fn query_focused_monitor() -> Option<String> {
@@ -1749,8 +1886,33 @@ impl PointerHandler for AppState {
                     dirty = true;
                 }
                 PointerEventKind::Motion { .. } => {
-                    // Check if user is dragging a Shelf file card OUT of the island (> 8px)
-                    if let Some(item_i) = self.surfaces[idx].interaction.shelf_drag_candidate {
+                    // Check if user is left-dragging on the detached bubble / multi-activity pill to switch Pomodoro <-> Recording
+                    if self.surfaces[idx].interaction.secondary_drag_active {
+                        let (ox, oy) = self.surfaces[idx].interaction.secondary_drag_origin;
+                        let dx = x - ox;
+                        let dy = y - oy;
+                        if dx.abs() > 16.0 || dy.abs() > 16.0 {
+                            let mut count = 0usize;
+                            if self.sys.utils.recording { count += 1; }
+                            if self.timer.is_active() { count += 1; }
+                            if !self.shelf.is_empty() { count += 1; }
+                            if self.sys.utils.idle_inhibit { count += 1; }
+                            if count >= 2 {
+                                let delta = if dx.abs() >= dy.abs() {
+                                    if dx > 0.0 { 1 } else { -1 }
+                                } else if dy > 0.0 {
+                                    1
+                                } else {
+                                    -1
+                                };
+                                self.surfaces[idx]
+                                    .island
+                                    .cycle_secondary(delta, count, now, &self.config);
+                                self.surfaces[idx].interaction.secondary_drag_origin = (x, y);
+                                dirty = true;
+                            }
+                        }
+                    } else if let Some(item_i) = self.surfaces[idx].interaction.shelf_drag_candidate {
                         let (sx, sy) = self.surfaces[idx].interaction.drag_start;
                         if (x - sx).hypot(y - sy) > 8.0 {
                             self.surfaces[idx].interaction.shelf_drag_candidate = None;
@@ -1839,9 +2001,16 @@ impl PointerHandler for AppState {
                             }
                         }
                         dirty = true;
+                    } else if self.config.mode.style == IslandMode::DynamicIsland && !self.surfaces[idx].island.is_open {
+                        // Left-press on detached bubble OR compact pill starts mouse-drag switching between Pomodoro <-> Recording!
+                        let on_bub = geom.bubble_rect.map(|b| b.contains(x, y)).unwrap_or(false);
+                        let on_pill = x >= geom.x && x <= geom.x + geom.width && y >= geom.y && y <= geom.y + geom.height;
+                        if on_bub || on_pill {
+                            self.surfaces[idx].interaction.secondary_drag_active = true;
+                            self.surfaces[idx].interaction.secondary_drag_origin = (x, y);
+                        }
                     } else if !self.surfaces[idx].island.is_open {
-                        // Clicking the compact pill OR closed top-edge strip ALWAYS opens the island
-                        // (so turning off `show_on_hover` can never lock you out!)
+                        // Caelestia mode: clicking closed top-edge strip opens the dashboard
                         self.surfaces[idx].island.set_open(true, now, &self.config);
                         dirty = true;
                     } else {
@@ -1850,6 +2019,34 @@ impl PointerHandler for AppState {
                             self.surfaces[idx].interaction.tab_drag_active = true;
                             self.surfaces[idx].interaction.tab_drag_start_x = x;
                         }
+                    }
+                }
+                PointerEventKind::Press { button, .. } if button == BTN_RIGHT => {
+                    // Right-click in iOS Dynamic Island mode opens (or collapses) the whole expanded island!
+                    if self.config.mode.style == IslandMode::DynamicIsland {
+                        if self.surfaces[idx].island.is_open {
+                            self.surfaces[idx].island.set_open(false, now, &self.config);
+                        } else {
+                            let on_bub = geom.bubble_rect.map(|b| b.contains(x, y)).unwrap_or(false);
+                            let target_tab = if on_bub {
+                                if !self.shelf.is_empty() && !self.timer.is_active() && !self.sys.utils.recording {
+                                    IosTab::Shelf
+                                } else {
+                                    IosTab::Tools
+                                }
+                            } else if self.sys.dash.media_title != "Nothing Playing" {
+                                IosTab::Media
+                            } else if self.sys.utils.recording || self.timer.is_active() {
+                                IosTab::Tools
+                            } else if !self.shelf.is_empty() {
+                                IosTab::Shelf
+                            } else {
+                                self.surfaces[idx].island.ios_tab
+                            };
+                            self.surfaces[idx].island.set_ios_tab(target_tab, now, &self.config);
+                            self.surfaces[idx].island.set_open(true, now, &self.config);
+                        }
+                        dirty = true;
                     }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_MIDDLE => {
@@ -1881,10 +2078,20 @@ impl PointerHandler for AppState {
                     horizontal,
                     ..
                 } => {
-                    let delta = if horizontal.absolute.abs() > vertical.absolute.abs() {
+                    let v_delta = if vertical.absolute.abs() > 0.01 {
+                        vertical.absolute
+                    } else {
+                        vertical.discrete as f64 * 15.0
+                    };
+                    let h_delta = if horizontal.absolute.abs() > 0.01 {
                         horizontal.absolute
                     } else {
-                        vertical.absolute
+                        horizontal.discrete as f64 * 15.0
+                    };
+                    let delta = if h_delta.abs() > v_delta.abs() {
+                        h_delta
+                    } else {
+                        v_delta
                     };
 
                     match self.surfaces[idx].island.hovered_target {
@@ -1934,15 +2141,54 @@ impl PointerHandler for AppState {
                             }
                         }
                         _ => {
-                            let tab_rects =
-                                self.surfaces[idx].island.tab_rects(surface_w, &self.config);
-                            if tab_rects.iter().any(|r| r.contains(x, y)) {
-                                if delta > 0.5 {
-                                    self.surfaces[idx].island.step_tab(1, now, &self.config);
-                                    dirty = true;
-                                } else if delta < -0.5 {
-                                    self.surfaces[idx].island.step_tab(-1, now, &self.config);
-                                    dirty = true;
+                            if self.config.mode.style == IslandMode::DynamicIsland
+                                && !self.surfaces[idx].island.is_open
+                                && delta.abs() > 0.1
+                            {
+                                let on_bub = geom.bubble_rect.map(|b| b.contains(x, y)).unwrap_or(false);
+                                let cooldown_ok = self.surfaces[idx]
+                                    .island
+                                    .last_scroll_toggle
+                                    .map(|t| now.saturating_duration_since(t) >= Duration::from_millis(200))
+                                    .unwrap_or(true);
+                                if cooldown_ok {
+                                    self.surfaces[idx].island.last_scroll_toggle = Some(now);
+                                    if on_bub {
+                                        // Scroll on detached bubble also cycles Pomodoro <-> Recording!
+                                        let mut count = 0usize;
+                                        if self.sys.utils.recording { count += 1; }
+                                        if self.timer.is_active() { count += 1; }
+                                        if !self.shelf.is_empty() { count += 1; }
+                                        if self.sys.utils.idle_inhibit { count += 1; }
+                                        let dir = if delta > 0.0 { 1 } else { -1 };
+                                        self.surfaces[idx].island.cycle_secondary(dir, count, now, &self.config);
+                                        dirty = true;
+                                    } else {
+                                        // 1 scroll-wheel notch on the compact pill toggles One-Line Glowing Lyrics mode!
+                                        let next = !self.surfaces[idx].island.ios_lyrics_mode;
+                                        self.surfaces[idx].island.ios_lyrics_mode = next;
+                                        if next {
+                                            self.lyrics.set_track(
+                                                &self.sys.dash.media_artist,
+                                                &self.sys.dash.media_title,
+                                                &self.sys.dash.media_album,
+                                                self.sys.dash.media_len_sec,
+                                            );
+                                        }
+                                        dirty = true;
+                                    }
+                                }
+                            } else {
+                                let tab_rects =
+                                    self.surfaces[idx].island.tab_rects(surface_w, &self.config);
+                                if tab_rects.iter().any(|r| r.contains(x, y)) {
+                                    if delta > 0.5 {
+                                        self.surfaces[idx].island.step_tab(1, now, &self.config);
+                                        dirty = true;
+                                    } else if delta < -0.5 {
+                                        self.surfaces[idx].island.step_tab(-1, now, &self.config);
+                                        dirty = true;
+                                    }
                                 }
                             }
                         }

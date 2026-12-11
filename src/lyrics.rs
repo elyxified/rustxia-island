@@ -1,15 +1,19 @@
 //! RustWave-architecture multi-provider syllable & character-level synced lyrics engine.
 //!
-//! Wave 0 (Word / Syllable-Synced):
-//!   1. BetterLyrics TTML (`lyrics-api.boidu.dev/ttml/getLyrics`)
-//!   2. BetterLyrics QQ Karaoke (`lyrics-api.boidu.dev/qq/getLyrics`)
-//!   3. LyricsPlus multi-mirror (`lyricsplus.prjktla.my.id`, `atomix.one`, `binimum.org`, ...)
-//! Wave 1 (Line-Synced & Enhanced LRC fallback):
-//!   4. LRCLIB (`lrclib.net/api/get` + `/api/search`) — Enhanced LRC `<mm:ss.xx>`, LRC, & plain
-//!   5. Musixmatch (`apic.musixmatch.com/ws/1.1`)
+//! Optimizations & Fixes (v0.7.0):
+//! - Zero-copy `Arc<LyricsSnapshot>` snapshots (eliminates 60 FPS deep cloning of the entire song!)
+//! - Fixed missing first-word bugs across ALL parsers:
+//!   * QQ Karaoke / QRC: handles BOTH `word(start,dur)` and `(start,dur)word`
+//!   * Enhanced LRC: preserves un-tagged leading word before first `<mm:ss.xx>`
+//!   * TTML: preserves leading text before first `<span>` & untimed spans (skips `x-translation`/`x-roman`)
+//!   * LyricsPlus: handles `syllabus` / `syllables`, float timestamps, & reconciles missing leading prefixes
+//!   * Standard LRC: supports multi-timestamp lines (`[mm:ss.xx][mm:ss.xx]text`)
 
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use std::thread;
 
 #[derive(Debug, Clone)]
@@ -29,7 +33,8 @@ pub struct LyricLine {
 }
 
 impl LyricLine {
-    /// Normalizes missing syllable and line durations (`min 120ms` per syllable, `min 200ms` per line).
+    /// Normalizes missing syllable and line durations (`min 120ms` per syllable, `min 200ms` per line)
+    /// and guarantees no leading word from `self.text` is ever dropped when syllable arrays omit it.
     pub fn normalize_syllable_durations(&mut self, next_line_ms: Option<i64>) {
         if self.end_ms <= self.time_ms {
             self.end_ms = match next_line_ms {
@@ -43,6 +48,34 @@ impl LyricLine {
 
         if self.syllables.is_empty() {
             return;
+        }
+
+        // Defensive check: if provider sent full `self.text` AND `self.syllables` omitted a leading word
+        // (common in some LyricsPlus / QRC responses), prepend the missing prefix at `self.time_ms`!
+        let joined: String = self.syllables.iter().map(|s| s.text.as_str()).collect();
+        let trimmed_text = self.text.trim();
+        let trimmed_joined = joined.trim();
+        if !trimmed_text.is_empty()
+            && !trimmed_joined.is_empty()
+            && trimmed_text.len() > trimmed_joined.len()
+        {
+            if let Some(prefix) = trimmed_text.strip_suffix(trimmed_joined) {
+                let pref_clean = prefix.trim_start();
+                if !pref_clean.trim().is_empty() {
+                    let first_syl_t = self.syllables[0].time_ms;
+                    let start_t = self.time_ms.min(first_syl_t);
+                    let dur = (first_syl_t - start_t).max(160);
+                    self.syllables.insert(
+                        0,
+                        LyricSyllable {
+                            time_ms: start_t,
+                            duration_ms: dur,
+                            text: pref_clean.to_string(),
+                            is_background: false,
+                        },
+                    );
+                }
+            }
         }
 
         let len = self.syllables.len();
@@ -158,8 +191,8 @@ pub enum LyricsStatus {
     NotFound,
 }
 
-#[derive(Clone)]
 pub struct LyricsSnapshot {
+    pub version: u64,
     pub status: LyricsStatus,
     pub provider: String,
     pub synced: bool,
@@ -169,7 +202,20 @@ pub struct LyricsSnapshot {
 
 struct SharedLyrics {
     track_key: String,
-    snapshot: LyricsSnapshot,
+    snapshot: Arc<LyricsSnapshot>,
+}
+
+static SNAPSHOT_VER: AtomicU64 = AtomicU64::new(1);
+
+fn empty_snapshot(status: LyricsStatus) -> Arc<LyricsSnapshot> {
+    Arc::new(LyricsSnapshot {
+        version: SNAPSHOT_VER.fetch_add(1, Ordering::Relaxed),
+        status,
+        provider: String::new(),
+        synced: false,
+        syllable_synced: false,
+        lines: Vec::new(),
+    })
 }
 
 pub struct LyricsProvider {
@@ -182,19 +228,14 @@ impl LyricsProvider {
         Self {
             shared: Arc::new(Mutex::new(SharedLyrics {
                 track_key: String::new(),
-                snapshot: LyricsSnapshot {
-                    status: LyricsStatus::Empty,
-                    provider: String::new(),
-                    synced: false,
-                    syllable_synced: false,
-                    lines: Vec::new(),
-                },
+                snapshot: empty_snapshot(LyricsStatus::Empty),
             })),
             last_key: String::new(),
         }
     }
 
-    pub fn set_track(&mut self, artist: &str, title: &str, album: &str, duration_sec: f64) {
+    /// Returns `true` if the track changed (caller can reset lyric scroll state).
+    pub fn set_track(&mut self, artist: &str, title: &str, album: &str, duration_sec: f64) -> bool {
         let a = artist.trim();
         let t = title.trim();
         if t.is_empty() || t == "Nothing Playing" || t == "Unknown Title" {
@@ -202,33 +243,22 @@ impl LyricsProvider {
                 self.last_key.clear();
                 if let Ok(mut g) = self.shared.lock() {
                     g.track_key.clear();
-                    g.snapshot = LyricsSnapshot {
-                        status: LyricsStatus::Empty,
-                        provider: String::new(),
-                        synced: false,
-                        syllable_synced: false,
-                        lines: Vec::new(),
-                    };
+                    g.snapshot = empty_snapshot(LyricsStatus::Empty);
                 }
+                return true;
             }
-            return;
+            return false;
         }
 
         let key = format!("{a}::{t}");
         if key == self.last_key {
-            return;
+            return false;
         }
         self.last_key = key.clone();
 
         if let Ok(mut g) = self.shared.lock() {
             g.track_key = key.clone();
-            g.snapshot = LyricsSnapshot {
-                status: LyricsStatus::Loading,
-                provider: String::new(),
-                synced: false,
-                syllable_synced: false,
-                lines: Vec::new(),
-            };
+            g.snapshot = empty_snapshot(LyricsStatus::Loading);
         }
 
         let shared = Arc::clone(&self.shared);
@@ -238,49 +268,37 @@ impl LyricsProvider {
         let dur_i = duration_sec.round() as i64;
 
         thread::Builder::new()
-            .name("island-lyrics-cascade".into())
+            .name("rustxia-lyrics-cascade".into())
             .spawn(move || {
                 let fetched = fetch_lyrics_cascade(&artist_s, &title_s, &album_s, dur_i);
                 if let Ok(mut g) = shared.lock() {
                     if g.track_key != key {
                         return;
                     }
-                    match fetched {
-                        Some(res) if !res.lines.is_empty() => {
-                            g.snapshot = LyricsSnapshot {
-                                status: LyricsStatus::Ready,
-                                provider: res.provider,
-                                synced: res.synced,
-                                syllable_synced: res.syllable_synced,
-                                lines: res.lines,
-                            };
-                        }
-                        _ => {
-                            g.snapshot = LyricsSnapshot {
-                                status: LyricsStatus::NotFound,
-                                provider: String::new(),
-                                synced: false,
-                                syllable_synced: false,
-                                lines: Vec::new(),
-                            };
-                        }
-                    }
+                    g.snapshot = match fetched {
+                        Some(res) if !res.lines.is_empty() => Arc::new(LyricsSnapshot {
+                            version: SNAPSHOT_VER.fetch_add(1, Ordering::Relaxed),
+                            status: LyricsStatus::Ready,
+                            provider: res.provider,
+                            synced: res.synced,
+                            syllable_synced: res.syllable_synced,
+                            lines: res.lines,
+                        }),
+                        _ => empty_snapshot(LyricsStatus::NotFound),
+                    };
                 }
             })
             .ok();
+
+        true
     }
 
-    pub fn snapshot(&self) -> LyricsSnapshot {
+    /// O(1) zero-copy `Arc` clone (zero heap allocations per frame!).
+    pub fn snapshot(&self) -> Arc<LyricsSnapshot> {
         if let Ok(g) = self.shared.lock() {
-            g.snapshot.clone()
+            Arc::clone(&g.snapshot)
         } else {
-            LyricsSnapshot {
-                status: LyricsStatus::Empty,
-                provider: String::new(),
-                synced: false,
-                syllable_synced: false,
-                lines: Vec::new(),
-            }
+            empty_snapshot(LyricsStatus::Empty)
         }
     }
 }
@@ -292,7 +310,6 @@ impl LyricsProvider {
 fn fetch_lyrics_cascade(artist: &str, title: &str, album: &str, duration: i64) -> Option<LyricsResult> {
     let mut best_line_only: Option<LyricsResult> = None;
 
-    // --- Wave 0: Syllable / Word-Synced Providers ---
     if let Some(mut res) = fetch_better_lyrics_ttml(artist, title, album, duration) {
         res.normalize_syllable_timings();
         if res.syllable_synced {
@@ -321,13 +338,9 @@ fn fetch_lyrics_cascade(artist: &str, title: &str, album: &str, duration: i64) -
         }
     }
 
-    // --- Wave 1: Line-Synced & Enhanced LRC Providers ---
     if let Some(mut res) = fetch_lrclib(artist, title, album, duration) {
         res.normalize_syllable_timings();
-        if res.syllable_synced {
-            return Some(res);
-        }
-        if res.synced {
+        if res.syllable_synced || res.synced {
             return Some(res);
         }
         if best_line_only.is_none() {
@@ -338,9 +351,6 @@ fn fetch_lyrics_cascade(artist: &str, title: &str, album: &str, duration: i64) -
     best_line_only
 }
 
-// -----------------------------------------------------------------------------
-// Provider 1: BetterLyrics TTML (`lyrics-api.boidu.dev/ttml/getLyrics`)
-// -----------------------------------------------------------------------------
 fn fetch_better_lyrics_ttml(artist: &str, title: &str, album: &str, duration: i64) -> Option<LyricsResult> {
     let mut url = format!(
         "https://lyrics-api.boidu.dev/ttml/getLyrics?s={}&a={}",
@@ -380,9 +390,6 @@ fn fetch_better_lyrics_ttml(artist: &str, title: &str, album: &str, duration: i6
     })
 }
 
-// -----------------------------------------------------------------------------
-// Provider 2: BetterLyrics QQ Karaoke (`lyrics-api.boidu.dev/qq/getLyrics`)
-// -----------------------------------------------------------------------------
 fn fetch_better_lyrics_qq(artist: &str, title: &str, album: &str, duration: i64) -> Option<LyricsResult> {
     let mut url = format!(
         "https://lyrics-api.boidu.dev/qq/getLyrics?s={}&a={}",
@@ -422,9 +429,6 @@ fn fetch_better_lyrics_qq(artist: &str, title: &str, album: &str, duration: i64)
     })
 }
 
-// -----------------------------------------------------------------------------
-// Provider 3: LyricsPlus Multi-Mirror (`lyricsplus.prjktla.my.id`, etc.)
-// -----------------------------------------------------------------------------
 fn fetch_lyrics_plus(artist: &str, title: &str, album: &str, duration: i64) -> Option<LyricsResult> {
     const MIRRORS: &[&str] = &[
         "https://lyricsplus.prjktla.my.id",
@@ -468,13 +472,18 @@ fn fetch_lyrics_plus(artist: &str, title: &str, album: &str, duration: i64) -> O
     None
 }
 
+fn json_ms(v: Option<&serde_json::Value>) -> Option<i64> {
+    let val = v?;
+    val.as_i64().or_else(|| val.as_f64().map(|f| f.round() as i64))
+}
+
 fn parse_lyrics_plus_json(json: &serde_json::Value) -> Option<Vec<LyricLine>> {
     let arr = json.get("lyrics")?.as_array()?;
     let mut lines = Vec::with_capacity(arr.len());
 
     for item in arr {
-        let time_ms = item.get("time").and_then(|v| v.as_i64()).unwrap_or(0);
-        let dur_ms = item.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
+        let time_ms = json_ms(item.get("time")).unwrap_or(0);
+        let dur_ms = json_ms(item.get("duration")).unwrap_or(0);
         let text = item
             .get("text")
             .and_then(|v| v.as_str())
@@ -483,10 +492,14 @@ fn parse_lyrics_plus_json(json: &serde_json::Value) -> Option<Vec<LyricLine>> {
             .to_string();
 
         let mut syllables = Vec::new();
-        if let Some(syl_arr) = item.get("syllabus").and_then(|v| v.as_array()) {
+        let syl_list = item
+            .get("syllabus")
+            .or_else(|| item.get("syllables"))
+            .and_then(|v| v.as_array());
+        if let Some(syl_arr) = syl_list {
             for s in syl_arr {
-                let st = s.get("time").and_then(|v| v.as_i64()).unwrap_or(time_ms);
-                let sd = s.get("duration").and_then(|v| v.as_i64()).unwrap_or(0);
+                let st = json_ms(s.get("time")).unwrap_or(time_ms);
+                let sd = json_ms(s.get("duration")).unwrap_or(0);
                 let stxt = s.get("text").and_then(|v| v.as_str()).unwrap_or("");
                 let is_bg = s
                     .get("isBackground")
@@ -516,9 +529,6 @@ fn parse_lyrics_plus_json(json: &serde_json::Value) -> Option<Vec<LyricLine>> {
     Some(lines)
 }
 
-// -----------------------------------------------------------------------------
-// Provider 4: LRCLIB (`lrclib.net/api/get` + `/api/search`)
-// -----------------------------------------------------------------------------
 fn fetch_lrclib(artist: &str, title: &str, album: &str, duration: i64) -> Option<LyricsResult> {
     let mut url = format!(
         "https://lrclib.net/api/get?artist_name={}&track_name={}",
@@ -565,7 +575,6 @@ fn fetch_lrclib(artist: &str, title: &str, album: &str, duration: i64) -> Option
 
 fn extract_lrclib_obj(v: &serde_json::Value) -> Option<LyricsResult> {
     if let Some(synced) = v.get("syncedLyrics").and_then(|s| s.as_str()) {
-        // Check for Enhanced LRC (`<mm:ss.xx>`) first
         let enhanced = parse_enhanced_lrc(synced);
         if enhanced.iter().any(|l| !l.syllables.is_empty()) {
             return Some(LyricsResult {
@@ -611,17 +620,15 @@ fn extract_lrclib_obj(v: &serde_json::Value) -> Option<LyricsResult> {
 }
 
 // =============================================================================
-// Parsers: TTML, QQ Karaoke, Enhanced LRC, Standard LRC
+// Fixed Parsers: TTML, QQ Karaoke (both orders!), Enhanced LRC, Multi-TS LRC
 // =============================================================================
 
-/// Parses Apple Music / BetterLyrics TTML (`<p begin="..." end="...">` + nested `<span begin="..." end="...">`).
 pub fn parse_ttml(xml: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
     let mut pos = 0usize;
 
     while let Some(rel_p) = xml[pos..].find("<p") {
         let p_start = pos + rel_p;
-        // Ensure `<p ` or `<p>` (not `<param` etc.)
         let next_ch = xml[p_start + 2..].chars().next();
         if !matches!(next_ch, Some(' ' | '>' | '\t' | '\n' | '\r')) {
             pos = p_start + 2;
@@ -646,7 +653,7 @@ pub fn parse_ttml(xml: &str) -> Vec<LyricLine> {
         let p_end = extract_xml_attr(open_tag, "end").and_then(parse_ttml_time_ms);
 
         let mut syllables = Vec::new();
-        parse_ttml_spans(inner, false, &mut syllables);
+        parse_ttml_spans(inner, p_begin.unwrap_or(0), false, &mut syllables);
 
         let line_text = if !syllables.is_empty() {
             let mut s = String::new();
@@ -680,17 +687,27 @@ pub fn parse_ttml(xml: &str) -> Vec<LyricLine> {
     lines
 }
 
-fn parse_ttml_spans(inner: &str, parent_bg: bool, out: &mut Vec<LyricSyllable>) {
+fn parse_ttml_spans(inner: &str, fallback_begin: i64, parent_bg: bool, out: &mut Vec<LyricSyllable>) {
     let mut i = 0usize;
     let bytes = inner.as_bytes();
 
     while i < bytes.len() {
         if let Some(rel_span) = inner[i..].find("<span") {
             let s_start = i + rel_span;
-            // Preserve whitespace sitting between sibling `<span>` elements!
             let between = xml_unescape(&strip_xml_tags(&inner[i..s_start]));
             if !between.is_empty() {
-                if let Some(last) = out.last_mut() {
+                if !between.trim().is_empty() {
+                    let (time_ms, text) = match out.last() {
+                        Some(last) => (last.time_ms + last.duration_ms, between),
+                        None => (fallback_begin, between.trim_start().to_string()),
+                    };
+                    out.push(LyricSyllable {
+                        time_ms,
+                        duration_ms: 0,
+                        text,
+                        is_background: parent_bg,
+                    });
+                } else if let Some(last) = out.last_mut() {
                     if !last.text.ends_with(' ') && between.contains(' ') {
                         last.text.push(' ');
                     }
@@ -702,8 +719,11 @@ fn parse_ttml_spans(inner: &str, parent_bg: bool, out: &mut Vec<LyricSyllable>) 
             };
             let open_end = s_start + open_end_rel;
             let open_tag = &inner[s_start..=open_end];
+            if open_tag.ends_with("/>") {
+                i = open_end + 1;
+                continue;
+            }
 
-            // Find matching </span> accounting for nested background <span> groups
             let mut depth = 1usize;
             let mut cursor = open_end + 1;
             let mut close_pos = None;
@@ -731,17 +751,30 @@ fn parse_ttml_spans(inner: &str, parent_bg: bool, out: &mut Vec<LyricSyllable>) 
                 break;
             };
             let content = &inner[open_end + 1..c_pos];
-            let is_bg = parent_bg
-                || extract_xml_attr(open_tag, "ttm:role")
-                    .map(|r| r.contains("x-bg"))
-                    .unwrap_or(false);
+            let role = extract_xml_attr(open_tag, "ttm:role").unwrap_or("");
+            // Skip non-sung translation / romanization metadata spans
+            if role.contains("x-translation") || role.contains("x-roman") {
+                i = c_pos + 7;
+                continue;
+            }
+            let is_bg = parent_bg || role.contains("x-bg");
 
             if content.contains("<span") {
-                parse_ttml_spans(content, is_bg, out);
-            } else if let Some(begin) = extract_xml_attr(open_tag, "begin").and_then(parse_ttml_time_ms) {
+                let next_fb = extract_xml_attr(open_tag, "begin")
+                    .and_then(parse_ttml_time_ms)
+                    .unwrap_or(fallback_begin);
+                parse_ttml_spans(content, next_fb, is_bg, out);
+            } else {
+                let begin = extract_xml_attr(open_tag, "begin")
+                    .and_then(parse_ttml_time_ms)
+                    .unwrap_or_else(|| {
+                        out.last()
+                            .map(|l| l.time_ms + l.duration_ms)
+                            .unwrap_or(fallback_begin)
+                    });
                 let end = extract_xml_attr(open_tag, "end").and_then(parse_ttml_time_ms);
                 let dur = end.map(|e| (e - begin).max(0)).unwrap_or(0);
-                let text = xml_unescape(content);
+                let text = xml_unescape(&strip_xml_tags(content));
                 if !text.is_empty() {
                     out.push(LyricSyllable {
                         time_ms: begin,
@@ -753,16 +786,33 @@ fn parse_ttml_spans(inner: &str, parent_bg: bool, out: &mut Vec<LyricSyllable>) 
             }
             i = c_pos + 7;
         } else {
+            // Preserve any trailing text after the last `</span>`
+            let tail = xml_unescape(&strip_xml_tags(&inner[i..]));
+            if !tail.trim().is_empty() && !out.is_empty() {
+                let t = out.last().map(|l| l.time_ms + l.duration_ms).unwrap_or(fallback_begin);
+                out.push(LyricSyllable {
+                    time_ms: t,
+                    duration_ms: 0,
+                    text: tail.trim_end().to_string(),
+                    is_background: parent_bg,
+                });
+            }
             break;
         }
     }
 }
 
 fn extract_xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let pat = format!("{name}=\"");
-    let start = tag.find(&pat)? + pat.len();
-    let end = tag[start..].find('"')?;
-    Some(&tag[start..start + end])
+    for quote in ['"', '\''] {
+        let pat = format!("{name}={quote}");
+        if let Some(idx) = tag.find(&pat) {
+            let start = idx + pat.len();
+            if let Some(end) = tag[start..].find(quote) {
+                return Some(&tag[start..start + end]);
+            }
+        }
+    }
+    None
 }
 
 fn parse_ttml_time_ms(s: &str) -> Option<i64> {
@@ -812,7 +862,9 @@ fn xml_unescape(s: &str) -> String {
         .replace("&#39;", "'")
 }
 
-/// Parses BetterLyrics / QQ Karaoke format: `[line_ms,dur_ms](word_ms,word_dur)text...`
+/// Parses BetterLyrics / QQ Karaoke supporting BOTH:
+/// - Prefix timing:  `[line_ms,dur_ms](word_ms,word_dur)text...`
+/// - Postfix QRC:    `[line_ms,dur_ms]text(word_ms,word_dur)...` (previously dropped the 1st word!)
 pub fn parse_better_karaoke(raw: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
     for line in raw.lines() {
@@ -833,31 +885,62 @@ pub fn parse_better_karaoke(raw: &str) -> Vec<LyricLine> {
 
         let rest = &trimmed[close + 1..];
         let mut syllables = Vec::new();
-        let mut cursor = 0usize;
-        while let Some(open_p) = rest[cursor..].find('(') {
-            let p_start = cursor + open_p;
-            let Some(close_p_rel) = rest[p_start..].find(')') else {
-                break;
-            };
-            let p_end = p_start + close_p_rel;
-            let timing = &rest[p_start + 1..p_end];
-            let next_p = rest[p_end + 1..]
-                .find('(')
-                .map(|x| p_end + 1 + x)
-                .unwrap_or(rest.len());
-            let word = &rest[p_end + 1..next_p];
-            cursor = next_p;
+        let prefix_style = rest.trim_start().starts_with('(');
 
-            let parts: Vec<&str> = timing.split(',').collect();
-            if parts.len() >= 2 {
-                if let (Ok(wt), Ok(wd)) = (parts[0].parse::<i64>(), parts[1].parse::<i64>()) {
-                    if !word.is_empty() {
-                        syllables.push(LyricSyllable {
-                            time_ms: wt,
-                            duration_ms: wd,
-                            text: word.to_string(),
-                            is_background: false,
-                        });
+        if prefix_style {
+            let mut cursor = 0usize;
+            while let Some(open_p) = rest[cursor..].find('(') {
+                let p_start = cursor + open_p;
+                let Some(close_p_rel) = rest[p_start..].find(')') else {
+                    break;
+                };
+                let p_end = p_start + close_p_rel;
+                let timing = &rest[p_start + 1..p_end];
+                let next_p = rest[p_end + 1..]
+                    .find('(')
+                    .map(|x| p_end + 1 + x)
+                    .unwrap_or(rest.len());
+                let word = &rest[p_end + 1..next_p];
+                cursor = next_p;
+
+                let parts: Vec<&str> = timing.split(',').collect();
+                if parts.len() >= 2 {
+                    if let (Ok(wt), Ok(wd)) = (parts[0].parse::<i64>(), parts[1].parse::<i64>()) {
+                        if !word.is_empty() {
+                            syllables.push(LyricSyllable {
+                                time_ms: wt,
+                                duration_ms: wd,
+                                text: word.to_string(),
+                                is_background: false,
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            // QRC postfix style: `word(t,d)word2(t2,d2)` — preserves the first word!
+            let mut cursor = 0usize;
+            while let Some(open_p) = rest[cursor..].find('(') {
+                let p_start = cursor + open_p;
+                let Some(close_p_rel) = rest[p_start..].find(')') else {
+                    break;
+                };
+                let p_end = p_start + close_p_rel;
+                let word = &rest[cursor..p_start];
+                let timing = &rest[p_start + 1..p_end];
+                cursor = p_end + 1;
+
+                let parts: Vec<&str> = timing.split(',').collect();
+                if parts.len() >= 2 {
+                    if let (Ok(wt), Ok(wd)) = (parts[0].parse::<i64>(), parts[1].parse::<i64>()) {
+                        if !word.is_empty() {
+                            syllables.push(LyricSyllable {
+                                time_ms: wt,
+                                duration_ms: wd,
+                                text: word.to_string(),
+                                is_background: false,
+                            });
+                        }
                     }
                 }
             }
@@ -877,7 +960,8 @@ pub fn parse_better_karaoke(raw: &str) -> Vec<LyricLine> {
     lines
 }
 
-/// Parses Enhanced LRC (`[mm:ss.xx] <mm:ss.xx>word <mm:ss.xx>word`).
+/// Parses Enhanced LRC (`[mm:ss.xx] FirstWord <mm:ss.xx>word <mm:ss.xx>word`),
+/// preserving any un-tagged first word before the first `<...>`.
 pub fn parse_enhanced_lrc(raw: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
     for line in raw.lines() {
@@ -894,6 +978,20 @@ pub fn parse_enhanced_lrc(raw: &str) -> Vec<LyricLine> {
         let rest = &trimmed[close + 1..];
         let mut syllables = Vec::new();
         let mut cursor = 0usize;
+
+        // Preserve leading word sitting BEFORE the first `<mm:ss.xx>` tag!
+        if let Some(first_a) = rest.find('<') {
+            let leading = rest[..first_a].trim_start();
+            if !leading.trim().is_empty() {
+                syllables.push(LyricSyllable {
+                    time_ms: line_ms,
+                    duration_ms: 0,
+                    text: leading.to_string(),
+                    is_background: false,
+                });
+            }
+            cursor = first_a;
+        }
 
         while let Some(open_a) = rest[cursor..].find('<') {
             let a_start = cursor + open_a;
@@ -933,28 +1031,36 @@ pub fn parse_enhanced_lrc(raw: &str) -> Vec<LyricLine> {
     lines
 }
 
-/// Parses standard line-synced LRC (`[mm:ss.xx] text`).
+/// Parses standard & multi-timestamp LRC (`[mm:ss.xx][mm:ss.xx] text`).
 pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
     for line in raw.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('[') {
+        let mut rest = line.trim();
+        let mut timestamps = Vec::new();
+        while rest.starts_with('[') {
+            let Some(close) = rest.find(']') else {
+                break;
+            };
+            if let Some(ms) = parse_lrc_ts_ms(&rest[1..close]) {
+                timestamps.push(ms);
+                rest = &rest[close + 1..];
+            } else {
+                break;
+            }
+        }
+        if timestamps.is_empty() {
             continue;
         }
-        let Some(close) = trimmed.find(']') else {
-            continue;
-        };
-        let Some(time_ms) = parse_lrc_ts_ms(&trimmed[1..close]) else {
-            continue;
-        };
-        let text = trimmed[close + 1..].trim();
+        let text = rest.trim();
         let display = if text.is_empty() { "♪" } else { text };
-        lines.push(LyricLine {
-            time_ms,
-            end_ms: 0,
-            text: display.to_string(),
-            syllables: Vec::new(),
-        });
+        for time_ms in timestamps {
+            lines.push(LyricLine {
+                time_ms,
+                end_ms: 0,
+                text: display.to_string(),
+                syllables: Vec::new(),
+            });
+        }
     }
     lines
 }
@@ -973,7 +1079,7 @@ fn curl_text(url: &str, timeout_secs: u32) -> Option<String> {
             "--max-time",
             &timeout_secs.to_string(),
             "-A",
-            "rustxia-island/0.4 (RustWave Lyrics Engine)",
+            "rustxia-island/0.7 (RustWave Lyrics Engine)",
             url,
         ])
         .stdin(Stdio::null())

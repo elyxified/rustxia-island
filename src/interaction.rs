@@ -33,6 +33,9 @@ pub struct InteractionState {
     pub tab_drag_active: bool,
     pub tab_drag_start_x: f32,
     pub shelf_drag_candidate: Option<usize>,
+    /// Left-drag on detached bubble or multi-activity pill to cycle Pomodoro <-> Recording.
+    pub secondary_drag_active: bool,
+    pub secondary_drag_origin: (f32, f32),
     /// True when pointer is hovering the iOS compact pill (triggers smart-buttons wave stretch).
     pub hovering_ios_pill: bool,
     /// True when pointer is hovering the iOS detached metaball bubble (morphs bubble into action capsule).
@@ -108,6 +111,7 @@ impl InteractionState {
         self.pressed = false;
         self.tab_drag_active = false;
         self.shelf_drag_candidate = None;
+        self.secondary_drag_active = false;
         self.hovering_ios_pill = false;
         self.hovering_ios_bubble = false;
         self.hovering_wake_strip = false;
@@ -152,6 +156,7 @@ impl InteractionState {
         self.pressed = false;
         self.tab_drag_active = false;
         self.shelf_drag_candidate = None;
+        self.secondary_drag_active = false;
     }
 
     pub fn on_external_open_changed(&mut self, is_open: bool, panel: PanelGeometry, cfg: &Config) {
@@ -206,7 +211,7 @@ impl InteractionState {
             }
 
             // Still allow explicit vertical drag down/up to open/close!
-            if self.pressed && self.shelf_drag_candidate.is_none() && (on_pill || self.within_panel_width(panel, x, cfg)) {
+            if self.pressed && self.shelf_drag_candidate.is_none() && !self.secondary_drag_active && (on_pill || self.within_panel_width(panel, x, cfg)) {
                 let drag_y = y - self.drag_start.1;
                 if drag_y > 22.0 {
                     self.shortcut_active = false;
