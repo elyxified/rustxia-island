@@ -216,6 +216,8 @@ pub struct MediaConfig {
     pub preferred_player: String,
     /// When true, "auto" skips browser MPRIS players (Firefox, Zen, Chromium, Chrome, Brave)
     pub ignore_browsers: bool,
+    /// Lyrics provider: "auto" (parallel wave race) or specific provider name
+    pub lyrics_provider: String,
 }
 
 impl Default for MediaConfig {
@@ -223,6 +225,7 @@ impl Default for MediaConfig {
         Self {
             preferred_player: "auto".into(),
             ignore_browsers: false,
+            lyrics_provider: "auto".into(),
         }
     }
 }

@@ -31,6 +31,8 @@ pub enum IpcCommand {
     PlayerList,
     PlayerSet { target: String },
     IgnoreBrowsers { enabled: bool },
+    LyricsSource { provider: String },
+    LyricsClearCache,
     ReloadTheme,
     ReloadConfig,
     Status,

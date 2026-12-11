@@ -56,7 +56,7 @@ use crate::config::{Config, IslandMode, MonitorMode, TabId};
 use crate::interaction::{InteractionAction, InteractionState};
 use crate::ipc::{self, IpcCommand, IpcResponse};
 use crate::island::{InteractiveId, IosActivitySnapshot, IosTab, IslandState};
-use crate::lyrics::LyricsProvider;
+use crate::lyrics::{LyricsProvider, LyricsProviderId};
 use crate::media_assets::MediaAssets;
 use crate::renderer::{render_island, Canvas};
 use crate::shelf::FileShelf;
@@ -313,8 +313,7 @@ impl AppState {
                 let interval = if visible { 700 } else { 1250 };
                 let _ = self.sys.poll_dash_if_due(false, interval);
                 self.assets.update_art_url(&self.sys.dash.media_art_url);
-                let want_lyrics = (mon.island.is_open && mon.island.ios_tab == IosTab::Media)
-                    || (!mon.island.is_open && mon.island.ios_lyrics_mode && visible);
+                let want_lyrics = self.sys.dash.media_title != "Nothing Playing";
                 if want_lyrics {
                     if self.lyrics.set_track(
                         &self.sys.dash.media_artist,
@@ -1185,6 +1184,41 @@ impl AppState {
                     message: format!("ignore_browsers: {enabled}"),
                 }
             }
+            IpcCommand::LyricsSource { provider } => {
+                let pid = LyricsProviderId::from_str_loose(&provider);
+                self.config.media.lyrics_provider = provider.to_ascii_lowercase();
+                self.save_config_silent();
+                self.lyrics.set_preferred_provider(pid);
+                self.lyrics.set_track(
+                    &self.sys.dash.media_artist,
+                    &self.sys.dash.media_title,
+                    &self.sys.dash.media_album,
+                    self.sys.dash.media_len_sec,
+                );
+                for s in &mut self.surfaces {
+                    s.island.lyrics_scroll_initialized = false;
+                    s.island.lyrics_wrap_cache = None;
+                }
+                self.schedule_all_redraws(qh);
+                IpcResponse {
+                    ok: true,
+                    message: format!("lyrics provider: {}", pid.label()),
+                }
+            }
+            IpcCommand::LyricsClearCache => {
+                self.lyrics.clear_cache();
+                self.lyrics.set_track(
+                    &self.sys.dash.media_artist,
+                    &self.sys.dash.media_title,
+                    &self.sys.dash.media_album,
+                    self.sys.dash.media_len_sec,
+                );
+                self.schedule_all_redraws(qh);
+                IpcResponse {
+                    ok: true,
+                    message: "lyrics cache cleared".into(),
+                }
+            }
             IpcCommand::ReloadTheme => {
                 let (palette, _) = Palette::load_auto(&self.config.resolved_palette_path());
                 self.theme.transition_to(palette, now);
@@ -1256,6 +1290,8 @@ pub fn run_daemon() -> Result<()> {
 
     let mut sys = SystemBackend::new();
     sys.set_media_prefs(config.media.preferred_player.clone(), config.media.ignore_browsers);
+    let mut lyrics = LyricsProvider::new();
+    lyrics.set_preferred_provider(LyricsProviderId::from_str_loose(&config.media.lyrics_provider));
 
     let mut app = AppState {
         registry_state: RegistryState::new(&globals),
@@ -1284,7 +1320,7 @@ pub fn run_daemon() -> Result<()> {
         sys,
         assets: MediaAssets::new(),
         cava: CavaEngine::new(),
-        lyrics: LyricsProvider::new(),
+        lyrics,
         shelf: FileShelf::default(),
         timer: FocusTimer::default(),
         started_at: Instant::now(),
@@ -1404,7 +1440,7 @@ pub fn run_daemon() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to register 1Hz timer: {:?}", e))?;
 
     info!(
-        "rustxia-island v0.7.0 running (mode={}, opacity={}%)",
+        "rustxia-island v0.7.1 running (mode={}, opacity={}%)",
         app.config.mode.style.label(),
         (app.config.appearance.opacity * 100.0).round() as u8
     );

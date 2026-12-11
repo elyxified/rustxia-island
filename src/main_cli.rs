@@ -51,6 +51,8 @@ enum Commands {
     },
     /// Control the built-in Pomodoro / Focus Timer (e.g. `25m`, `toggle`, `reset`)
     Timer { action: String },
+    /// Select lyrics provider (`auto`, `kugou`, `better_lyrics`, `lyrics_plus`, `apple_music`, `lrclib`, `musixmatch`, `qq_karaoke`, `lrc_red`, `syllable_sync`, `unison`, `youtube_captions`, `youtube_music`, `megalobiz`, `genius`, or `clear-cache`)
+    Lyrics { target: String },
     /// Select or inspect the active MPRIS media player source (e.g. lock to Spotify, ignore YouTube)
     Player {
         #[command(subcommand)]
@@ -126,6 +128,13 @@ pub fn run() -> Result<()> {
             ShelfAction::Clear => IpcCommand::ShelfClear,
         },
         Commands::Timer { action } => IpcCommand::Timer { action },
+        Commands::Lyrics { target } => {
+            if target.eq_ignore_ascii_case("clear-cache") || target.eq_ignore_ascii_case("clear") {
+                IpcCommand::LyricsClearCache
+            } else {
+                IpcCommand::LyricsSource { provider: target }
+            }
+        }
         Commands::Player { action } => match action {
             PlayerAction::List => IpcCommand::PlayerList,
             PlayerAction::Set { target } => IpcCommand::PlayerSet { target },

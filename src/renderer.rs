@@ -3451,7 +3451,7 @@ fn draw_glowing_lyrics_stage(
             }
             fonts.draw_text(
                 canvas,
-                "Syncing lyrics (BetterLyrics · LyricsPlus · LRCLIB)…",
+                "Syncing lyrics…",
                 r.x + 16.0,
                 cy + 16.0,
                 r.w - 32.0,
@@ -5427,7 +5427,7 @@ fn draw_ios_one_line_lyrics_pill(
             fonts.draw_text(canvas, "Syncing lyrics…", clip_l, pill.y, view_w, pill.h, font_size::SMALLER, false, palette.on_surface_variant, opacity * 0.85, 0.5);
         }
         _ => {
-            let fallback = format!("♪ {} — {}", sys.dash.media_title, sys.dash.media_artist);
+            let fallback = format!("{} — {}", sys.dash.media_title, sys.dash.media_artist);
             fonts.draw_text(canvas, &fallback, clip_l, pill.y, view_w, pill.h, font_size::SMALLER, true, palette.on_surface, opacity * 0.9, 0.5);
         }
     }

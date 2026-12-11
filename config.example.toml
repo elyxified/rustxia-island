@@ -49,3 +49,5 @@ transition_ms = 200
 preferred_player = "auto"
 # Ignore browser MPRIS sources (Zen, Firefox, Chromium, Chrome, Brave) in auto mode so YouTube won't hijack Spotify
 ignore_browsers = false
+# "auto" (parallel wave race) or one of: lastwave, lrc_red, apple_music, better_lyrics, qq_karaoke, kugou, syllable_sync, musixmatch, lrclib, lyrics_plus, unison, youtube_captions, youtube_music, megalobiz, genius
+lyrics_provider = "auto"

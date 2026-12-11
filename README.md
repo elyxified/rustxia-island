@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://github.com/elyxified/rustxia-island/releases">
-    <img src="https://img.shields.io/badge/version-0.7.0-ff8fa3?style=for-the-badge" alt="Version 0.7.0" />
+    <img src="https://img.shields.io/badge/version-0.7.1-ff8fa3?style=for-the-badge" alt="Version 0.7.1" />
   </a>
   <img src="https://img.shields.io/badge/Rust-2021-dea584?style=for-the-badge&logo=rust&logoColor=white" alt="Rust" />
   <img src="https://img.shields.io/badge/Wayland-Layer--Shell-ffbc00?style=for-the-badge&logo=wayland&logoColor=black" alt="Wayland Layer-Shell" />
