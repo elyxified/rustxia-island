@@ -441,13 +441,17 @@ impl AppState {
                 }
             };
 
-        // Compute double-buffer-safe clear rect: union of last 2 frames' dirty rects!
+        // Force full clear across all SlotPool buffers while animating so shrinking panels
+        // never leave ghost trails; keep fast tight dirty-rect clearing once settled!
+        if mon.island.is_animating() {
+            mon.force_full_clear = 3;
+        }
         let clear_rect = if mon.force_full_clear > 0 {
             mon.force_full_clear -= 1;
             None
         } else {
             union_rect(mon.prev_dirty_1, mon.prev_dirty_2)
-                .map(|(x0, y0, x1, y1)| ((x0 - 4).max(0), (y0 - 4).max(0), (x1 + 4).min(phys_w), (y1 + 4).min(phys_h)))
+                .map(|(x0, y0, x1, y1)| ((x0 - 8).max(0), (y0 - 8).max(0), (x1 + 8).min(phys_w), (y1 + 8).min(phys_h)))
         };
 
         let mut canvas = Canvas::new(raw_bytes, phys_w, phys_h, scale, self.config.round_scale());
@@ -474,7 +478,7 @@ impl AppState {
         let damage = if clear_rect.is_none() {
             Some((0, 0, phys_w, phys_h))
         } else {
-            union_rect(mon.prev_dirty_1, curr_dirty)
+            union_rect(clear_rect, curr_dirty)
         };
         mon.prev_dirty_2 = mon.prev_dirty_1;
         mon.prev_dirty_1 = curr_dirty;

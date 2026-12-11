@@ -4582,9 +4582,9 @@ fn draw_ios_dynamic_island(
         }
     }
 
-    // 3. Render either Smart Compact Pill (with inline hover buttons / OSD) or Full Expanded Hub
-    if expand < 0.38 {
-        let compact_alpha = ((1.0 - expand / 0.38).clamp(0.0, 1.0)) * vis;
+    // 3. Render either Smart Compact Pill or Full Expanded Hub (fade out before pill shrinks past controls)
+    if expand < 0.35 {
+        let compact_alpha = ((1.0 - expand / 0.35).clamp(0.0, 1.0)) * vis;
         draw_ios_compact_pill(
             canvas,
             island,
@@ -4600,8 +4600,8 @@ fn draw_ios_dynamic_island(
             compact_alpha,
             elapsed_sec,
         );
-    } else {
-        let exp_alpha = (((expand - 0.38) / 0.62).clamp(0.0, 1.0)) * vis;
+    } else if expand > 0.72 {
+        let exp_alpha = (((expand - 0.72) / 0.28).clamp(0.0, 1.0)) * vis;
         draw_ios_expanded_hub(
             canvas,
             pill,
