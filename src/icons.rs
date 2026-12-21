@@ -4,6 +4,7 @@ use crate::renderer::{draw_sdf_rect, Canvas};
 use crate::theme::Rgba;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum Icon {
     Dashboard,
     QueueMusic,
@@ -48,6 +49,8 @@ pub enum Icon {
     Expand,
     Plus,
     Stop,
+    Grid,
+    Close,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -319,6 +322,17 @@ pub fn draw_icon(
             canvas.draw_line(cx - s * 0.28, cy - s * 0.28, cx - s * 0.28, cy - s * 0.04, stroke, color, opacity);
             canvas.draw_line(cx + s * 0.28, cy + s * 0.28, cx + s * 0.04, cy + s * 0.28, stroke, color, opacity);
             canvas.draw_line(cx + s * 0.28, cy + s * 0.28, cx + s * 0.28, cy + s * 0.04, stroke, color, opacity);
+        }
+        Icon::Grid => {
+            let g = s * 0.26;
+            let o = s * 0.18;
+            for (dx, dy) in [(-o, -o), (o, -o), (-o, o), (o, o)] {
+                draw_sdf_rect(canvas, cx + dx - g * 0.5, cy + dy - g * 0.5, g, g, [2.0; 4], if filled { color } else { transparent }, color, if filled { 0.0 } else { stroke }, opacity);
+            }
+        }
+        Icon::Close => {
+            canvas.draw_line(cx - s * 0.26, cy - s * 0.26, cx + s * 0.26, cy + s * 0.26, stroke, color, opacity);
+            canvas.draw_line(cx + s * 0.26, cy - s * 0.26, cx - s * 0.26, cy + s * 0.26, stroke, color, opacity);
         }
         Icon::Stop => {
             let sz = s * 0.52;

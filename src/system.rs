@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, NaiveDate};
 
-pub const NET_HISTORY_LEN: usize = 45;
+pub const NET_HISTORY_LEN: usize = 1100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsdKind {
@@ -100,6 +100,9 @@ pub struct DashTelemetry {
     pub storage_total_gib: f32,
     pub net_down_bps: f64,
     pub net_up_bps: f64,
+    pub cpu_hist: VecDeque<f32>,
+    pub gpu_hist: VecDeque<f32>,
+    pub mem_hist: VecDeque<f32>,
     pub net_down_hist: VecDeque<f32>,
     pub net_up_hist: VecDeque<f32>,
     pub battery_present: bool,
@@ -140,6 +143,9 @@ impl Default for DashTelemetry {
             storage_total_gib: 0.0,
             net_down_bps: 0.0,
             net_up_bps: 0.0,
+            cpu_hist: VecDeque::with_capacity(NET_HISTORY_LEN),
+            gpu_hist: VecDeque::with_capacity(NET_HISTORY_LEN),
+            mem_hist: VecDeque::with_capacity(NET_HISTORY_LEN),
             net_down_hist: VecDeque::with_capacity(NET_HISTORY_LEN),
             net_up_hist: VecDeque::with_capacity(NET_HISTORY_LEN),
             battery_present: false,
@@ -281,6 +287,7 @@ pub struct SystemBackend {
     last_utils_poll: Instant,
     inhibit_child: Option<Child>,
     shared_rec: Arc<Mutex<SharedRecorder>>,
+    pending_shelf_paths: Arc<Mutex<Vec<PathBuf>>>,
     bg_dash: Arc<Mutex<Option<DashTelemetry>>>,
     bg_dash_busy: Arc<std::sync::atomic::AtomicBool>,
     pub preferred_player: String,
@@ -307,6 +314,7 @@ impl SystemBackend {
             last_storage_poll: Instant::now() - Duration::from_secs(30),
             last_utils_poll: Instant::now() - Duration::from_secs(10),
             inhibit_child: None,
+            pending_shelf_paths: Arc::new(Mutex::new(Vec::new())),
             shared_rec: Arc::new(Mutex::new(SharedRecorder {
                 child: None,
                 started: None,
@@ -463,6 +471,18 @@ impl SystemBackend {
         self.dash.mem_pct = m_pct;
         self.dash.mem_used_gib = m_used;
         self.dash.mem_total_gib = m_tot;
+        if self.dash.cpu_hist.len() >= NET_HISTORY_LEN {
+            self.dash.cpu_hist.pop_front();
+        }
+        if self.dash.gpu_hist.len() >= NET_HISTORY_LEN {
+            self.dash.gpu_hist.pop_front();
+        }
+        if self.dash.mem_hist.len() >= NET_HISTORY_LEN {
+            self.dash.mem_hist.pop_front();
+        }
+        self.dash.cpu_hist.push_back(self.dash.cpu_pct);
+        self.dash.gpu_hist.push_back(self.dash.gpu_pct);
+        self.dash.mem_hist.push_back(self.dash.mem_pct);
         if let Some((rx, tx)) = read_net_bytes() {
             if let Some((prx, ptx, pt)) = self.prev_net {
                 let dt = now.saturating_duration_since(pt).as_secs_f64().max(0.1);
@@ -886,11 +906,21 @@ impl SystemBackend {
         }
     }
 
+    /// Drains any newly saved screenshot or screen-recording paths to auto-add to the Session File Shelf.
+    pub fn take_pending_shelf_paths(&self) -> Vec<PathBuf> {
+        if let Ok(mut q) = self.pending_shelf_paths.lock() {
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Captures a screen region to clipboard + ~/Pictures using grim+slurp (wlroots/Hyprland) or spectacle (KDE).
     pub fn screenshot_region(&self) {
+        let shelf_q = Arc::clone(&self.pending_shelf_paths);
         thread::Builder::new()
             .name("rustxia-screenshot".into())
-            .spawn(|| {
+            .spawn(move || {
                 thread::sleep(Duration::from_millis(180));
                 let pics = dirs::picture_dir()
                     .or_else(|| dirs::home_dir().map(|h| h.join("Pictures")))
@@ -900,10 +930,17 @@ impl SystemBackend {
                 let out_path = pics.join(format!("screenshot_{ts}.png"));
 
                 if is_kde_session() && cmd_exists("spectacle") {
-                    let _ = Command::new("spectacle")
+                    let ok = Command::new("spectacle")
                         .args(["-r", "-b", "-c", "-o"])
                         .arg(&out_path)
-                        .status();
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if ok && out_path.is_file() {
+                        if let Ok(mut q) = shelf_q.lock() {
+                            q.push(out_path);
+                        }
+                    }
                     return;
                 }
                 if cmd_exists("grim") && cmd_exists("slurp") {
@@ -931,6 +968,9 @@ impl SystemBackend {
                                         }
                                     }
                                     notify_send("Screenshot saved & copied", &out_path.display().to_string());
+                                    if let Ok(mut q) = shelf_q.lock() {
+                                        q.push(out_path);
+                                    }
                                 }
                             }
                         }
@@ -1026,6 +1066,9 @@ impl SystemBackend {
                         .unwrap_or_else(|| "recording.mp4".into());
                     rec.status = format!("Saved {fname}");
                     notify_send("Screen recording saved", &path.display().to_string());
+                    if let Ok(mut q) = self.pending_shelf_paths.lock() {
+                        q.push(path);
+                    }
                 } else {
                     rec.status = format!("Ready ({})", self.utils.recorder_backend.name());
                 }

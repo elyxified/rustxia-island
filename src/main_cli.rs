@@ -38,8 +38,26 @@ enum Commands {
     Tab { target: String },
     /// Switch between iOS Dynamic Island and Caelestia Dashboard (`ios` | `caelestia` | `toggle`)
     Mode { style: String },
-    /// Open the live in-island Settings panel
+    /// Toggle the live in-island Settings tab
     Settings,
+    /// Toggle the Media & Glowing Lyrics tab directly
+    Media,
+    /// Toggle the Workspace Overview tab (WS 1-10 with Hyprland IPC drag-to-move & swap)
+    #[command(alias = "ws", alias = "workspaces")]
+    Overview,
+    /// Toggle the Performance telemetry tab (CPU, iGPU, RAM, Disk, Network, Battery)
+    #[command(alias = "perf")]
+    Performance,
+    /// Toggle the Session File Shelf tab
+    #[command(alias = "files")]
+    Files,
+    /// Toggle the Pomodoro & Capture Tools tab
+    Tools,
+    /// Toggle the Dashboard tab (Caelestia mode)
+    Dash,
+    /// Toggle the Utilities tab (Caelestia mode)
+    #[command(alias = "utils")]
+    Utilities,
     /// Set shell transparency live (25..100, e.g. `rustxia-island opacity 63`)
     Opacity { percent: u8 },
     /// Toggle Low-Profile 0% GPU eco mode (`on` | `off` | `toggle`)
@@ -122,6 +140,13 @@ pub fn run() -> Result<()> {
         Commands::Tab { target } => IpcCommand::Tab { target },
         Commands::Mode { style } => IpcCommand::Mode { style },
         Commands::Settings => IpcCommand::Settings,
+        Commands::Media => IpcCommand::ToggleTab { tab: "media".into() },
+        Commands::Overview => IpcCommand::ToggleTab { tab: "overview".into() },
+        Commands::Performance => IpcCommand::ToggleTab { tab: "performance".into() },
+        Commands::Files => IpcCommand::ToggleTab { tab: "shelf".into() },
+        Commands::Tools => IpcCommand::ToggleTab { tab: "tools".into() },
+        Commands::Dash => IpcCommand::ToggleTab { tab: "dash".into() },
+        Commands::Utilities => IpcCommand::ToggleTab { tab: "utilities".into() },
         Commands::Opacity { percent } => IpcCommand::Opacity { percent },
         Commands::LowProfile { mode } => IpcCommand::LowProfile { mode },
         Commands::TopOffset { pixels } => IpcCommand::TopOffset { pixels },

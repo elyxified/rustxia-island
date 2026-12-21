@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, IslandMode, TabId};
+use crate::config::{Config, IslandMode, PerfLayout, TabId};
 use crate::interaction::PanelGeometry;
 use crate::tokens::{
     dashboard, durations, font_size, padding, rounding, spacing, AnimValue, CurveKind, SpringValue,
@@ -55,15 +55,20 @@ impl Rect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IosTab {
     Media,
+    Overview,
+    Performance,
     Shelf,
     Tools,
     Settings,
 }
 
 impl IosTab {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Media => "Media",
+            Self::Overview => "WS",
+            Self::Performance => "Perf",
             Self::Shelf => "Shelf",
             Self::Tools => "Tools",
             Self::Settings => "Settings",
@@ -73,9 +78,11 @@ impl IosTab {
     pub fn expanded_size(self) -> (f32, f32) {
         match self {
             Self::Media => (680.0, 304.0),
-            Self::Shelf => (560.0, 296.0),
-            Self::Tools => (580.0, 308.0),
-            Self::Settings => (600.0, 396.0),
+            Self::Overview => (940.0, 356.0),
+            Self::Performance => (856.0, 410.0),
+            Self::Shelf => (624.0, 296.0),
+            Self::Tools => (624.0, 308.0),
+            Self::Settings => (756.0, 396.0),
         }
     }
 }
@@ -109,6 +116,7 @@ impl IosActivitySnapshot {
             || self.has_osd
     }
 
+    #[allow(dead_code)]
     pub fn active_secondaries(&self) -> Vec<SecondaryActivity> {
         let mut out = Vec::with_capacity(4);
         if self.recording {
@@ -179,6 +187,7 @@ impl RippleEffect {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum InteractiveId {
     Tab(usize),
     ToggleSettings,
@@ -194,6 +203,14 @@ pub enum InteractiveId {
     SliderTopOffset,
     ToggleHoverOpen,
     ToggleSmartAutoHide,
+    ToggleOverviewFollow,
+    ToggleBgShapes,
+    SetPerfLayout(PerfLayout),
+    #[allow(dead_code)]
+    SetPerfWindow(u16),
+    PerfWindowDec,
+    PerfWindowInc,
+    PerfWindowInput,
     ToggleHideInFullscreen,
     Toggle12hClock,
     ToggleClockSeconds,
@@ -236,6 +253,9 @@ pub enum InteractiveId {
     ShelfPasteClipboard,
     ShelfCopyAll,
     ShelfClear,
+    OverviewFocusWs(i32),
+    OverviewWinItem(usize),
+    OverviewCloseWin(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -282,6 +302,12 @@ pub struct IslandState {
     pub storage_anim: AnimValue,
 
     pub ios_lyrics_mode: bool,
+    /// `(win_idx, address, class, origin_pos, drag_pos, is_dragging)`
+    pub dragging_overview_win: Option<(usize, String, String, (f32, f32), (f32, f32), bool)>,
+    pub shelf_scroll_offset: usize,
+    pub perf_win_editing: bool,
+    pub perf_win_buf: String,
+    pub perf_win_select_all: bool,
     pub manual_hidden: bool,
     pub active_secondary_idx: usize,
     pub last_scroll_toggle: Option<Instant>,
@@ -337,6 +363,11 @@ impl IslandState {
             mem_anim: AnimValue::new(0.0, durations::NORMAL, CurveKind::Emphasized),
             storage_anim: AnimValue::new(0.0, durations::NORMAL, CurveKind::Emphasized),
             ios_lyrics_mode: false,
+            dragging_overview_win: None,
+            shelf_scroll_offset: 0,
+            perf_win_editing: false,
+            perf_win_buf: String::new(),
+            perf_win_select_all: false,
             manual_hidden: false,
             active_secondary_idx: 0,
             last_scroll_toggle: None,
@@ -384,7 +415,7 @@ impl IslandState {
         if cfg.mode.style != IslandMode::DynamicIsland {
             return;
         }
-        let scale = cfg.appearance.anim_scale;
+        let scale = cfg.effective_anim_scale();
         let expanded = self.is_open || self.drag_over_active;
 
         // Track last active moment so smart auto-hide waits calmly before tucking away
@@ -477,7 +508,7 @@ impl IslandState {
         // Subtle wave pulse so switching between Pomodoro <-> Recording feels physical!
         let cur_sep = self.bubble_sep.value();
         self.bubble_sep.set_immediate((cur_sep - 0.14).max(0.2));
-        self.bubble_sep.set_target(1.0, now, cfg.appearance.anim_scale);
+        self.bubble_sep.set_target(1.0, now, cfg.effective_anim_scale());
         self.last_awake_at = now;
     }
 
@@ -485,12 +516,12 @@ impl IslandState {
         self.manual_hidden = hidden;
         if hidden {
             self.is_open = false;
-            self.ios_expand.set_target(0.0, now, cfg.appearance.anim_scale);
-            self.ios_visibility.set_target(0.0, now, cfg.appearance.anim_scale);
-            self.offset_scale.set_target(1.0, now, cfg.appearance.anim_scale);
+            self.ios_expand.set_target(0.0, now, cfg.effective_anim_scale());
+            self.ios_visibility.set_target(0.0, now, cfg.effective_anim_scale());
+            self.offset_scale.set_target(1.0, now, cfg.effective_anim_scale());
         } else {
             self.last_awake_at = now;
-            self.ios_visibility.set_target(1.0, now, cfg.appearance.anim_scale);
+            self.ios_visibility.set_target(1.0, now, cfg.effective_anim_scale());
         }
     }
 
@@ -502,13 +533,13 @@ impl IslandState {
         self.last_awake_at = now;
         if cfg.mode.style == IslandMode::DynamicIsland {
             self.ios_expand
-                .set_target(if open { 1.0 } else { 0.0 }, now, cfg.appearance.anim_scale);
+                .set_target(if open { 1.0 } else { 0.0 }, now, cfg.effective_anim_scale());
             if open {
-                self.ios_visibility.set_target(1.0, now, cfg.appearance.anim_scale);
+                self.ios_visibility.set_target(1.0, now, cfg.effective_anim_scale());
             }
         } else {
             self.offset_scale
-                .set_target(if open { 0.0 } else { 1.0 }, now, cfg.appearance.anim_scale);
+                .set_target(if open { 0.0 } else { 1.0 }, now, cfg.effective_anim_scale());
         }
     }
 
@@ -525,15 +556,15 @@ impl IslandState {
         self.settings_open = false;
         if cfg.mode.style == IslandMode::Caelestia {
             let (w, h) = Self::total_size_for_tab(cfg, clamped, false);
-            self.width.set_target(w, now, cfg.appearance.anim_scale);
-            self.height.set_target(h, now, cfg.appearance.anim_scale);
+            self.width.set_target(w, now, cfg.effective_anim_scale());
+            self.height.set_target(h, now, cfg.effective_anim_scale());
         }
         self.indicator_pos
-            .set_target(clamped as f32, now, cfg.appearance.anim_scale);
+            .set_target(clamped as f32, now, cfg.effective_anim_scale());
         let label = cfg.tabs.order[clamped].label();
         let target_ind_w = (label.len() as f32 * (font_size::NORMAL * 0.56)).max(46.0);
         self.indicator_width
-            .set_target(target_ind_w, now, cfg.appearance.anim_scale);
+            .set_target(target_ind_w, now, cfg.effective_anim_scale());
     }
 
     pub fn set_ios_tab(&mut self, tab: IosTab, now: Instant, cfg: &Config) {
@@ -544,8 +575,8 @@ impl IslandState {
         self.settings_open = tab == IosTab::Settings;
         if cfg.mode.style == IslandMode::DynamicIsland && self.is_open {
             let (w, h) = tab.expanded_size();
-            self.width.set_target(w, now, cfg.appearance.anim_scale);
-            self.height.set_target(h, now, cfg.appearance.anim_scale);
+            self.width.set_target(w, now, cfg.effective_anim_scale());
+            self.height.set_target(h, now, cfg.effective_anim_scale());
         }
     }
 
@@ -562,14 +593,14 @@ impl IslandState {
             self.settings_open = !self.settings_open;
             self.set_open(true, now, cfg);
             let (w, h) = Self::total_size_for_tab(cfg, self.active_tab, self.settings_open);
-            self.width.set_target(w, now, cfg.appearance.anim_scale);
-            self.height.set_target(h, now, cfg.appearance.anim_scale);
+            self.width.set_target(w, now, cfg.effective_anim_scale());
+            self.height.set_target(h, now, cfg.effective_anim_scale());
         }
     }
 
     pub fn step_tab(&mut self, delta: isize, now: Instant, cfg: &Config) {
         if cfg.mode.style == IslandMode::DynamicIsland {
-            let order = [IosTab::Media, IosTab::Shelf, IosTab::Tools, IosTab::Settings];
+            let order = [IosTab::Media, IosTab::Performance, IosTab::Shelf, IosTab::Tools, IosTab::Overview, IosTab::Settings];
             let cur = order.iter().position(|&t| t == self.ios_tab).unwrap_or(0) as isize;
             let next = (cur + delta).clamp(0, (order.len() - 1) as isize) as usize;
             self.set_ios_tab(order[next], now, cfg);
@@ -591,31 +622,31 @@ impl IslandState {
         self.last_awake_at = now;
         if cfg.mode.style == IslandMode::Caelestia {
             let (w, h) = Self::total_size_for_tab(cfg, self.active_tab, self.settings_open);
-            self.width.set_target(w, now, cfg.appearance.anim_scale);
-            self.height.set_target(h, now, cfg.appearance.anim_scale);
+            self.width.set_target(w, now, cfg.effective_anim_scale());
+            self.height.set_target(h, now, cfg.effective_anim_scale());
             self.offset_scale.set_target(
                 if self.is_open { 0.0 } else { 1.0 },
                 now,
-                cfg.appearance.anim_scale,
+                cfg.effective_anim_scale(),
             );
         } else {
             self.offset_scale.set_immediate(0.0);
-            self.ios_visibility.set_target(1.0, now, cfg.appearance.anim_scale);
+            self.ios_visibility.set_target(1.0, now, cfg.effective_anim_scale());
             self.ios_expand.set_target(
                 if self.is_open { 1.0 } else { 0.0 },
                 now,
-                cfg.appearance.anim_scale,
+                cfg.effective_anim_scale(),
             );
             let (w, h) = if self.is_open {
                 self.ios_tab.expanded_size()
             } else {
                 (176.0, 34.0)
             };
-            self.width.set_target(w, now, cfg.appearance.anim_scale);
-            self.height.set_target(h, now, cfg.appearance.anim_scale);
+            self.width.set_target(w, now, cfg.effective_anim_scale());
+            self.height.set_target(h, now, cfg.effective_anim_scale());
         }
         self.indicator_pos
-            .set_target(self.active_tab as f32, now, cfg.appearance.anim_scale);
+            .set_target(self.active_tab as f32, now, cfg.effective_anim_scale());
     }
 
     pub fn trigger_ripple(&mut self, id: InteractiveId, rect: Rect, px: f32, py: f32, now: Instant) {
@@ -627,7 +658,7 @@ impl IslandState {
     }
 
     pub fn update(&mut self, now: Instant, cfg: &Config) -> bool {
-        let scale = cfg.appearance.anim_scale;
+        let scale = cfg.effective_anim_scale();
         let mut changed = false;
         changed |= self.offset_scale.update(now, scale);
         changed |= self.ios_expand.update(now, scale);
@@ -725,7 +756,8 @@ impl IslandState {
         let b_exp = self.bubble_expand.value().clamp(0.0, 1.15);
         let hh = (pill.h * 0.5).min(19.0) * sep.clamp(0.0, 1.0);
         let hw = hh + b_exp.max(0.0) * 42.0; // 19 -> 61 (width 38px -> 122px action pill!)
-        let gap = 10.0 * sep.clamp(0.0, 1.0);
+        let base_gap = if cfg.appearance.ios_top_offset <= 0.5 { 20.0 } else { 10.0 };
+        let gap = base_gap * sep.clamp(0.0, 1.0);
         let cx = pill.x + pill.w + gap + hw - (1.0 - sep.clamp(0.0, 1.0)) * 12.0;
         let cy = pill.y + pill.h * 0.5;
         Some((cx, cy, hw, hh))
@@ -824,8 +856,9 @@ impl IslandState {
             }
 
             let pill = self.island_rect(surface_w, cfg);
-            let mut x0 = (pill.x - 10.0).max(0.0);
-            let mut x1 = (pill.x + pill.w + 10.0).min(surface_w);
+            let ear_pad = if cfg.appearance.ios_top_offset <= 0.5 { 26.0 } else { 10.0 };
+            let mut x0 = (pill.x - ear_pad).max(0.0);
+            let mut x1 = (pill.x + pill.w + ear_pad).min(surface_w);
             if let Some((bcx, _, bhw, _)) = self.ios_bubble_capsule(surface_w, cfg) {
                 x0 = x0.min((bcx - bhw - 10.0).max(0.0));
                 x1 = x1.max((bcx + bhw + 10.0).min(surface_w));

@@ -127,6 +127,7 @@ impl MediaAssets {
         self.face.clone()
     }
 
+    #[allow(dead_code)]
     pub fn cover_image(&self) -> Option<Arc<RgbaImage>> {
         self.art.lock().ok().and_then(|g| g.image.clone())
     }
@@ -185,6 +186,7 @@ impl MediaAssets {
             .name("rustxia-art-fetch".into())
             .spawn(move || {
                 let img = fetch_and_decode_art(&url, 192).map(Arc::new);
+                crate::trim_heap();
                 if let Ok(mut g) = shared.lock() {
                     g.url = url;
                     g.generation = ART_GEN.fetch_add(1, Ordering::Relaxed);

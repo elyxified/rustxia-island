@@ -1,8 +1,8 @@
 # Rustxia Island Configuration
-# Stored at ~/.config/rustxia-island/config.toml (live-edited via the in-island Settings button!)
+# Stored at ~/.config/rustxia-island/config.toml (live-edited via the in-island Settings tab!)
 
 [mode]
-# "dynamic_island" = iOS-style floating pill + metaball split bubble + expanded hub (Lyrics, File Shelf, Timer, Tools)
+# "dynamic_island" = iOS-style floating/docked pill + metaball bubble + expanded hub (Media, Perf, Shelf, Tools, WS, Settings)
 # "caelestia"      = Top-edge concave SDF Caelestia dashboard (Dash, Media, Performance, Utilities)
 style = "dynamic_island"
 
@@ -20,6 +20,8 @@ horizontal_padding = 28.0
 smart_auto_hide = true
 # Hide island automatically when watching fullscreen video or gaming
 hide_in_fullscreen = true
+# Switch to target workspace after dragging a window in the WS Overview tab (false = silent move)
+overview_follow_moved = false
 auto_hide_delay_secs = 3.5
 
 [appearance]
@@ -31,9 +33,15 @@ anim_scale = 1.0
 opacity = 0.63
 # Scale inner cards to match glass translucency
 translucent_cards = true
-# Low-Profile / Eco mode: disables continuous 60 FPS animations, Cava, and glow bloom for ~0% GPU compositor load
+# Low-Profile / Eco mode: disables continuous 60 FPS animations, Cava, and glow bloom for ~0% GPU load
 low_profile = false
-# Distance in pixels from the top screen edge in iOS Dynamic Island mode (0..48)
+# Drifting decorative background shapes behind the Media tab (off by default for lower CPU usage)
+bg_shapes = false
+# Perf tab graph card style: "layered" | "split" | "docked"
+perf_layout = "split"
+# Rolling graph history window in seconds (10..600, editable in Settings via ±10s stepper or direct typing)
+perf_graph_secs = 30
+# Distance in pixels from the top screen edge in iOS mode (0.0 = concave screen-edge blend, 1.0..40.0 = floating gap)
 ios_top_offset = 8.0
 twelve_hour_clock = false
 show_clock_seconds = false
@@ -47,9 +55,9 @@ palette_path = "palette.toml"
 transition_ms = 200
 
 [media]
-# "auto" or a specific MPRIS player name/prefix (e.g. "spotify", "mpv", "vlc")
+# "auto" or a specific MPRIS player name/prefix (e.g. "spotify", "rustwave", "mpv", "vlc")
 preferred_player = "auto"
-# Ignore browser MPRIS sources (Zen, Firefox, Chromium, Chrome, Brave) in auto mode so YouTube won't hijack Spotify
+# Ignore browser MPRIS sources (Zen, Firefox, Chromium, Chrome, Brave) in auto mode so YouTube won't hijack music players
 ignore_browsers = false
 # "auto" (parallel wave race) or one of: lastwave, lrc_red, apple_music, better_lyrics, qq_karaoke, kugou, syllable_sync, musixmatch, lrclib, lyrics_plus, unison, youtube_captions, youtube_music, megalobiz, genius
 lyrics_provider = "auto"

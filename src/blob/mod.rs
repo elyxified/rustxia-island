@@ -333,3 +333,57 @@ pub fn eval_floating_pill_metaball_sdf(
     }
     d_pill
 }
+
+
+/// Evaluates the top-edge docked Dynamic Island pill (`ios_top_offset == 0`) with
+/// circular concave screen-edge fillets ("end-margin blend ears") on both sides,
+/// plus optional detached metaball bubble.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_docked_pill_metaball_sdf(
+    px: f32,
+    py: f32,
+    pill_x: f32,
+    pill_y: f32,
+    pill_w: f32,
+    pill_h: f32,
+    bottom_r: f32,
+    ear_k: f32,
+    bubble: Option<(f32, f32, f32, f32)>,
+    bubble_r: f32,
+    metaball_k: f32,
+) -> f32 {
+    let top_ext = 16.0_f32;
+    let y_bot = pill_y + pill_h;
+    let cx = pill_x + pill_w * 0.5;
+    let cy = (y_bot - top_ext) * 0.5;
+    let hw = pill_w * 0.5;
+    let hh = (y_bot + top_ext) * 0.5;
+    let r = bottom_r.min(hw).min(y_bot.max(0.0));
+    let d_body = sd_rounded_box4(px, py, cx, cy, hw, hh, [0.0, r, r, 0.0]);
+
+    let mut d_pill = if ear_k > 0.5 && py < ear_k {
+        let ax = (px - cx).abs() - hw;
+        if ax < ear_k {
+            let d_ear = ear_k - (ear_k - ax).hypot(ear_k - py);
+            d_body.min(d_ear)
+        } else {
+            let d_tip = (ax - ear_k).hypot(py);
+            d_body.min(d_tip)
+        }
+    } else {
+        d_body
+    };
+
+    if let Some((bcx, bcy, bhw, bhh)) = bubble {
+        if bhw > 0.5 && bhh > 0.5 {
+            let d_bub = sd_rounded_box(px, py, bcx, bcy, bhw, bhh, bubble_r.min(bhw.min(bhh)));
+            if metaball_k > 0.5 && d_pill < metaball_k && d_bub < metaball_k {
+                d_pill = smin_circular(d_pill, d_bub, metaball_k);
+            } else {
+                d_pill = d_pill.min(d_bub);
+            }
+        }
+    }
+    d_pill
+}

@@ -8,6 +8,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::tokens::rounding;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PerfLayout {
+    Layered,
+    #[default]
+    Split,
+    Docked,
+}
+
+fn default_perf_graph_secs() -> u16 {
+    30
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IslandMode {
@@ -128,6 +141,8 @@ pub struct TriggerConfig {
     pub smart_auto_hide: bool,
     /// Automatically tuck away the island when a fullscreen window is active (Hyprland / Niri)
     pub hide_in_fullscreen: bool,
+    #[serde(default)]
+    pub overview_follow_moved: bool,
     /// Seconds of inactivity before smart_auto_hide glides the island away
     pub auto_hide_delay_secs: f32,
 }
@@ -141,6 +156,7 @@ impl Default for TriggerConfig {
             horizontal_padding: rounding::EXTRA_LARGE,
             smart_auto_hide: true,
             hide_in_fullscreen: true,
+            overview_follow_moved: false,
             auto_hide_delay_secs: 3.5,
         }
     }
@@ -157,6 +173,12 @@ pub struct AppearanceConfig {
     pub translucent_cards: bool,
     /// Low-Profile / Eco mode: disables 60 FPS animations, Cava, and glow bloom for ~0% GPU load
     pub low_profile: bool,
+    #[serde(default)]
+    pub bg_shapes: bool,
+    #[serde(default)]
+    pub perf_layout: PerfLayout,
+    #[serde(default = "default_perf_graph_secs")]
+    pub perf_graph_secs: u16,
     /// Distance in logical pixels from the top screen edge in iOS Dynamic Island mode (0..=48)
     pub ios_top_offset: f32,
     pub twelve_hour_clock: bool,
@@ -173,6 +195,9 @@ impl Default for AppearanceConfig {
             opacity: 0.63,
             translucent_cards: true,
             low_profile: false,
+            bg_shapes: false,
+            perf_layout: PerfLayout::Split,
+            perf_graph_secs: 30,
             ios_top_offset: 8.0,
             twelve_hour_clock: false,
             show_clock_seconds: false,
@@ -262,6 +287,16 @@ impl Config {
             p.to_path_buf()
         } else {
             Self::config_dir().join(p)
+        }
+    }
+
+    /// Effective animation scale: `0.0` in Low-Profile mode (single-frame instant snaps, 0% GPU animation load).
+    #[inline]
+    pub fn effective_anim_scale(&self) -> f32 {
+        if self.appearance.low_profile {
+            0.0
+        } else {
+            self.appearance.anim_scale
         }
     }
 

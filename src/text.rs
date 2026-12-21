@@ -6,7 +6,8 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use fontdue::{Font, FontSettings};
 
@@ -38,15 +39,18 @@ struct CachedGlow {
 }
 
 pub struct FontEngine {
+    regular_path: Option<PathBuf>,
+    bold_path: Option<PathBuf>,
     regular: Option<Font>,
     bold: Option<Font>,
+    last_font_use: Option<Instant>,
     cache: HashMap<GlyphKey, CachedGlyph>,
     glow_cache: HashMap<GlyphKey, CachedGlow>,
 }
 
 impl FontEngine {
     pub fn new() -> Self {
-        let regular = load_first_existing_font(&[
+        let regular_path = find_first_existing_font(&[
             dirs::home_dir().map(|h| h.join(".local/share/fonts/GoogleSansFlex.ttf")),
             dirs::home_dir().map(|h| h.join(".local/share/fonts/GoogleSans-Regular.ttf")),
             Some(PathBuf::from("/usr/share/fonts/TTF/GoogleSansFlex.ttf")),
@@ -67,7 +71,7 @@ impl FontEngine {
             fc_match_font("sans-serif"),
         ]);
 
-        let bold = load_first_existing_font(&[
+        let bold_path = find_first_existing_font(&[
             dirs::home_dir().map(|h| h.join(".local/share/fonts/GoogleSans-Bold.ttf")),
             // Arch Linux paths
             Some(PathBuf::from("/usr/share/fonts/noto/NotoSans-Bold.ttf")),
@@ -85,11 +89,54 @@ impl FontEngine {
         ]);
 
         Self {
-            regular,
-            bold,
-            cache: HashMap::with_capacity(512),
-            glow_cache: HashMap::with_capacity(256),
+            regular_path,
+            bold_path,
+            regular: None,
+            bold: None,
+            last_font_use: None,
+            cache: HashMap::with_capacity(128),
+            glow_cache: HashMap::with_capacity(64),
         }
+    }
+
+    /// Drops parsed `fontdue::Font` outline tables (~15-22 MB) after 3s without new glyph misses,
+    /// keeping all rasterized glyph bitmaps cached (~150 KB) for full-speed rendering.
+    pub fn unload_idle_fonts(&mut self, now: Instant) -> bool {
+        if self.regular.is_none() && self.bold.is_none() {
+            return false;
+        }
+        let idle = self
+            .last_font_use
+            .map(|t| now.saturating_duration_since(t) >= Duration::from_secs(3))
+            .unwrap_or(true);
+        if idle {
+            self.regular = None;
+            self.bold = None;
+            self.last_font_use = None;
+            crate::trim_heap();
+            return true;
+        }
+        false
+    }
+
+    fn load_font_if_needed(&mut self, bold: bool) -> Option<&Font> {
+        self.last_font_use = Some(Instant::now());
+        if bold {
+            if self.bold.is_none() {
+                if let Some(ref p) = self.bold_path {
+                    self.bold = load_font_path(p);
+                }
+            }
+            if self.bold.is_some() {
+                return self.bold.as_ref();
+            }
+        }
+        if self.regular.is_none() {
+            if let Some(ref p) = self.regular_path {
+                self.regular = load_font_path(p);
+            }
+        }
+        self.regular.as_ref().or(self.bold.as_ref())
     }
 
     fn glyph_key(ch: char, px_size: f32, bold: bool) -> GlyphKey {
@@ -104,16 +151,14 @@ impl FontEngine {
         let px = px_size.max(6.0);
         let key = Self::glyph_key(ch, px, bold);
         if !self.cache.contains_key(&key) {
-            if self.cache.len() >= 768 {
+            if self.cache.len() >= 512 {
                 self.cache.clear();
                 self.glow_cache.clear();
             }
-            let font = if bold {
-                self.bold.as_ref().or(self.regular.as_ref())?
-            } else {
-                self.regular.as_ref().or(self.bold.as_ref())?
+            let (metrics, bitmap) = {
+                let font = self.load_font_if_needed(bold)?;
+                font.rasterize(ch, px)
             };
-            let (metrics, bitmap) = font.rasterize(ch, px);
             self.cache.insert(
                 key,
                 CachedGlyph {
@@ -133,7 +178,7 @@ impl FontEngine {
         if self.glow_cache.contains_key(&key) {
             return Some(());
         }
-        if self.glow_cache.len() >= 384 {
+        if self.glow_cache.len() >= 192 {
             self.glow_cache.clear();
         }
         let g = self.cache.get(&key)?;
@@ -544,15 +589,22 @@ impl FontEngine {
     }
 }
 
-fn load_first_existing_font(candidates: &[Option<PathBuf>]) -> Option<Font> {
+fn find_first_existing_font(candidates: &[Option<PathBuf>]) -> Option<PathBuf> {
     for path in candidates.iter().flatten() {
-        if let Ok(bytes) = fs::read(path) {
-            if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
-                return Some(font);
-            }
+        if path.is_file() {
+            return Some(path.clone());
         }
     }
     None
+}
+
+fn load_font_path(path: &Path) -> Option<Font> {
+    let bytes = fs::read(path).ok()?;
+    let settings = FontSettings {
+        scale: 24.0,
+        ..FontSettings::default()
+    };
+    Font::from_bytes(bytes, settings).ok()
 }
 
 fn fc_match_font(pattern: &str) -> Option<PathBuf> {

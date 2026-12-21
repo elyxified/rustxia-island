@@ -424,7 +424,7 @@ impl LyricsProvider {
             }
             // 2. Instant On-Disk Cache check (< 1 millisecond!)
             if let Some(disk_res) = load_disk_cache(&key) {
-                if g.mem_cache.len() >= 24 {
+                if g.mem_cache.len() >= 8 {
                     g.mem_cache.clear();
                 }
                 g.mem_cache.insert(key.clone(), disk_res.clone());
@@ -458,11 +458,12 @@ impl LyricsProvider {
                             g.snapshot = ready_snapshot(res.clone());
                         }
                         if is_final {
-                            if g.mem_cache.len() >= 24 {
+                            if g.mem_cache.len() >= 8 {
                                 g.mem_cache.clear();
                             }
                             g.mem_cache.insert(key.clone(), res.clone());
                             save_disk_cache(&key, res);
+                            crate::trim_heap();
                         }
                     }
                 };
@@ -499,6 +500,30 @@ impl LyricsProvider {
         } else {
             empty_snapshot(LyricsStatus::Empty)
         }
+    }
+
+    /// Cheap CPU-only check returning `(snapshot_version, active_line_idx)` so Low-Profile mode
+    /// only commits a Wayland frame when the lyric line ACTUALLY changes (once every ~3-5s)!
+    pub fn active_line_key(&self, pos_ms: i64, progress: f32) -> (u64, usize) {
+        let snap = self.snapshot();
+        if snap.status != LyricsStatus::Ready || snap.lines.is_empty() {
+            return (snap.version, usize::MAX);
+        }
+        let idx = if snap.synced {
+            let mut best = 0usize;
+            for (i, line) in snap.lines.iter().enumerate() {
+                if line.time_ms <= pos_ms + 80 {
+                    best = i;
+                } else {
+                    break;
+                }
+            }
+            best
+        } else {
+            ((progress * (snap.lines.len().saturating_sub(1)) as f32).round() as usize)
+                .min(snap.lines.len() - 1)
+        };
+        (snap.version, idx)
     }
 }
 

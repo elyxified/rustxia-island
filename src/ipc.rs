@@ -22,6 +22,7 @@ pub enum IpcCommand {
     Tab { target: String },
     Mode { style: String },
     Settings,
+    ToggleTab { tab: String },
     Opacity { percent: u8 },
     LowProfile { mode: String },
     TopOffset { pixels: u8 },

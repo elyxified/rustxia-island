@@ -1,6 +1,7 @@
 //! Wayland Layer-Shell runtime (`smithay-client-toolkit` + `calloop` + `wl_shm`)
 //! with native Wayland Drag-and-Drop (`wl_data_device_manager`) for the Session File Shelf.
 
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape as CursorShape, WpCursorShapeDeviceV1};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -29,16 +30,16 @@ use smithay_client_toolkit::{
             event_created_child,
             globals::registry_queue_init,
             protocol::{
-                wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_output,
-                wl_pointer, wl_seat, wl_shm, wl_surface,
+                wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard,
+                wl_output, wl_pointer, wl_seat, wl_shm, wl_surface,
             },
-            Connection, Dispatch, Proxy, QueueHandle,
+            Connection, Dispatch, Proxy, QueueHandle, WEnum,
         },
     },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
-        pointer::{PointerEvent, PointerEventKind, PointerHandler, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT},
+        pointer::{cursor_shape::CursorShapeManager, PointerEvent, PointerEventKind, PointerHandler, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT},
         Capability, SeatHandler, SeatState,
     },
     shell::{
@@ -55,6 +56,7 @@ use crate::cava::CavaEngine;
 use crate::config::{Config, IslandMode, MonitorMode, TabId};
 use crate::interaction::{InteractionAction, InteractionState};
 use crate::ipc::{self, IpcCommand, IpcResponse};
+use crate::hypr_ipc::OverviewBackend;
 use crate::island::{InteractiveId, IosActivitySnapshot, IosTab, IslandState};
 use crate::lyrics::{LyricsProvider, LyricsProviderId};
 use crate::media_assets::MediaAssets;
@@ -103,6 +105,8 @@ struct MonitorSurface {
     force_full_clear: u8,
     committed_hidden: bool,
     unmapped_for_fullscreen: bool,
+    requested_size: (u32, u32),
+    last_drawn_lyric_key: Option<(u64, usize)>,
 
     island: IslandState,
     interaction: InteractionState,
@@ -123,7 +127,7 @@ impl MonitorSurface {
 
         let must_recreate = match &self.pool {
             None => true,
-            Some(p) => p.len() > frame_bytes * 3 + 4096,
+            Some(p) => p.len() > frame_bytes * 2 + 4096,
         };
         if must_recreate {
             self.pool =
@@ -161,6 +165,9 @@ pub struct AppState {
     layer_shell: LayerShell,
 
     pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    cursor_shape_manager: Option<CursorShapeManager>,
+    cursor_shape_device: Option<WpCursorShapeDeviceV1>,
     last_press_serial: u32,
     dnd: DndState,
 
@@ -173,6 +180,8 @@ pub struct AppState {
     lyrics: LyricsProvider,
     shelf: FileShelf,
     timer: FocusTimer,
+    ov: OverviewBackend,
+    last_cap_gen: u64,
     started_at: Instant,
     surfaces: Vec<MonitorSurface>,
     last_active_output: Option<String>,
@@ -182,16 +191,141 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn desired_surface_size(&self) -> (u32, u32) {
-        let (max_w, max_h) = IslandState::max_island_size(&self.config);
-        let pad = (self.config.appearance.smoothing + self.config.appearance.rounding + 24.0).ceil();
-        let w = if self.config.appearance.border_thickness > 0.5 {
-            0
+    fn layer_namespace(&self) -> &'static str {
+        if self.config.appearance.low_profile {
+            // Distinct namespace bypasses Hyprland `^rustxia-island$` Kawase blur rules -> 0% GPU blur!
+            "rustxia-island-eco"
         } else {
-            (max_w + pad * 2.0).ceil() as u32
+            "rustxia-island"
+        }
+    }
+
+    /// Tight Wayland layer-surface sizing:
+    /// Compact iOS pill uses ~780x80 instead of ~1228x600 (12x smaller texture & Hyprland blur FBO!).
+    fn desired_surface_size_for(&self, is_open: bool, drag_over: bool, ios_tab: IosTab) -> (u32, u32) {
+        if self.config.mode.style == IslandMode::DynamicIsland {
+            let top_off = self.config.appearance.ios_top_offset.clamp(0.0, 48.0);
+            if is_open || drag_over {
+                let w = if !drag_over && ios_tab == IosTab::Overview {
+                    1000
+                } else if !drag_over && ios_tab == IosTab::Performance {
+                    916
+                } else {
+                    812
+                };
+                (w, (440.0 + top_off).ceil() as u32)
+            } else {
+                // Fits 520px hovered 1-line lyrics pill + concave ears + 122px detached bubble comfortably
+                (812, (76.0 + top_off).ceil() as u32)
+            }
+        } else {
+            let (max_w, max_h) = IslandState::max_island_size(&self.config);
+            let pad = (self.config.appearance.smoothing + self.config.appearance.rounding + 24.0).ceil();
+            let w = if self.config.appearance.border_thickness > 0.5 {
+                0
+            } else {
+                (max_w + pad * 2.0).ceil() as u32
+            };
+            let h = (max_h + self.config.appearance.border_thickness + pad + 16.0).ceil() as u32;
+            (w, h)
+        }
+    }
+
+    fn desired_surface_size(&self) -> (u32, u32) {
+        self.desired_surface_size_for(false, false, IosTab::Media)
+    }
+
+    /// Dynamically grows/shrinks the Wayland LayerSurface so collapsed pills never keep a huge
+    /// 1228x600 blur surface mapped over the upper half of the monitor!
+    fn sync_surface_size(&mut self, idx: usize) -> bool {
+        let Some(mon) = self.surfaces.get(idx) else {
+            return false;
         };
-        let h = (max_h + self.config.appearance.border_thickness + pad + 52.0).ceil() as u32;
-        (w, h)
+        if !mon.configured || mon.unmapped_for_fullscreen {
+            return false;
+        }
+        let want = self.desired_surface_size_for(mon.island.is_open, mon.island.drag_over_active, mon.island.ios_tab);
+        let cur = mon.requested_size;
+        if want == cur {
+            return false;
+        }
+        let growing = want.0 > cur.0 || want.1 > cur.1;
+        let shrinking = want.0 < cur.0 || want.1 < cur.1;
+        // Never shrink surface height until collapse spring has completely settled!
+        if shrinking && (mon.island.is_animating() || mon.island.ios_expand.value() > 0.02) {
+            return false;
+        }
+        let anchor = if self.config.mode.style == IslandMode::Caelestia && self.config.appearance.border_thickness > 0.5 {
+            Anchor::TOP | Anchor::LEFT | Anchor::RIGHT
+        } else {
+            Anchor::TOP
+        };
+        let mon = &mut self.surfaces[idx];
+        mon.requested_size = want;
+        if growing {
+            // Surface resize can emit a transient compositor Leave/Enter; never collapse from it!
+            mon.interaction.ios_leave_grace_at = None;
+        } else if shrinking {
+            // Immediately release oversized expanded SlotPool (e.g. 968x448 -> 780x84) & trim heap!
+            mon.pool = None;
+            crate::trim_heap();
+        }
+        mon.layer.set_anchor(anchor);
+        mon.layer.set_size(want.0, want.1);
+        mon.layer.commit();
+        // Wait for compositor `configure` before attaching a buffer of the new dimensions
+        // so Hyprland never stretches/squashes the previous frame's fonts during resize!
+        true
+    }
+
+    /// Recreates Wayland layer surfaces when toggling Low-Profile (`rustxia-island` <-> `rustxia-island-eco`)
+    /// so Hyprland Kawase blur immediately turns OFF in 0% GPU mode and back ON in normal mode!
+    fn rebuild_layer_surfaces(&mut self, qh: &QueueHandle<Self>) {
+        if self.gaming_frozen {
+            return;
+        }
+        let ns = self.layer_namespace();
+        let anchor = if self.config.mode.style == IslandMode::Caelestia && self.config.appearance.border_thickness > 0.5 {
+            Anchor::TOP | Anchor::LEFT | Anchor::RIGHT
+        } else {
+            Anchor::TOP
+        };
+        let sizes: Vec<(u32, u32)> = self
+            .surfaces
+            .iter()
+            .map(|m| self.desired_surface_size_for(m.island.is_open, m.island.drag_over_active, m.island.ios_tab))
+            .collect();
+        for (mon, (w, h)) in self.surfaces.iter_mut().zip(sizes) {
+            let wl_surface = self.compositor_state.create_surface(qh);
+            let layer = self.layer_shell.create_layer_surface(
+                qh,
+                wl_surface,
+                Layer::Overlay,
+                Some(ns),
+                Some(&mon.output),
+            );
+            layer.set_anchor(anchor);
+            layer.set_size(w, h);
+            layer.set_exclusive_zone(-1);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            layer.commit();
+
+            // Old `mon.layer` drops here, cleanly destroying old wl_surface + zwlr_layer_surface_v1
+            mon.layer = layer;
+            mon.configured = false;
+            mon.frame_pending = false;
+            mon.needs_redraw = true;
+            mon.requested_size = (w.max(1), h.max(1));
+            mon.width = w.max(1);
+            mon.height = h.max(1);
+            mon.last_input_region = None;
+            mon.prev_dirty_1 = None;
+            mon.prev_dirty_2 = None;
+            mon.force_full_clear = 2;
+            mon.committed_hidden = false;
+            mon.pool = None;
+        }
+        info!("Switched Wayland layer namespace -> '{}' (low_profile={})", ns, self.config.appearance.low_profile);
     }
 
     fn should_attach_to_output(&self, name: &str, existing_count: usize) -> bool {
@@ -220,7 +354,7 @@ impl AppState {
             qh,
             wl_surface,
             Layer::Overlay,
-            Some("rustxia-island"),
+            Some(self.layer_namespace()),
             Some(&output),
         );
 
@@ -253,6 +387,8 @@ impl AppState {
             force_full_clear: 2,
             committed_hidden: false,
             unmapped_for_fullscreen: false,
+            requested_size: (w.max(1), h.max(1)),
+            last_drawn_lyric_key: None,
             island: IslandState::new(&self.config),
             interaction: InteractionState::default(),
             pool: None,
@@ -321,6 +457,9 @@ impl AppState {
             mon.force_full_clear = 2;
             mon.pool = None; // Return SHM buffer RAM while gaming
         }
+        self.ov.set_capture_active(false);
+        self.fonts.unload_idle_fonts(Instant::now() + Duration::from_secs(10));
+        crate::trim_heap();
         info!("Fullscreen detected -> entered 0% CPU/GPU gaming freeze (surfaces unmapped)");
     }
 
@@ -336,11 +475,11 @@ impl AppState {
         } else {
             Anchor::TOP
         };
-        let (w, h) = self.desired_surface_size();
-
         let mut to_redraw = Vec::new();
         for idx in 0..self.surfaces.len() {
+            let (w, h) = self.desired_surface_size_for(self.surfaces[idx].island.is_open, self.surfaces[idx].island.drag_over_active, self.surfaces[idx].island.ios_tab);
             let mon = &mut self.surfaces[idx];
+            mon.requested_size = (w.max(1), h.max(1));
             mon.island.last_awake_at = now;
             mon.committed_hidden = false;
             mon.force_full_clear = 2;
@@ -410,8 +549,9 @@ impl AppState {
         // - In iOS mode: skip heavy `/proc` + `df` completely, throttle to 1200ms while hidden!
         if visible || is_ios {
             if is_ios {
+                let need_hw = mon.island.is_open && mon.island.ios_tab == IosTab::Performance;
                 let interval = if low_prof { 2200 } else if visible { 700 } else { 1250 };
-                let _ = self.sys.poll_dash_if_due(false, interval, low_prof);
+                let _ = self.sys.poll_dash_if_due(need_hw, interval, low_prof);
                 self.assets.update_art_url(&self.sys.dash.media_art_url);
                 let want_lyrics = self.sys.dash.media_title != "Nothing Playing";
                 if want_lyrics {
@@ -425,8 +565,17 @@ impl AppState {
                         mon.island.lyrics_wrap_cache = None;
                     }
                 }
-                if mon.island.is_open && mon.island.ios_tab == IosTab::Tools {
-                    self.sys.poll_utils_if_due();
+                if mon.island.is_open {
+                    match mon.island.ios_tab {
+                        IosTab::Tools => {
+                            let _ = self.sys.poll_utils_if_due();
+                        }
+                        IosTab::Overview => {
+                            self.ov.set_capture_active(true);
+                            self.ov.refresh_if_due(false);
+                        }
+                        _ => {}
+                    }
                 }
             } else {
                 match active_tab {
@@ -471,7 +620,7 @@ impl AppState {
 
         if is_ios {
             // Smooth 220ms leave-grace collapse for expanded iOS hub
-            if mon.island.is_open && !mon.island.drag_over_active {
+            if mon.island.is_open && !mon.island.drag_over_active && mon.island.dragging_overview_win.is_none() {
                 if let Some(left_at) = mon.interaction.ios_leave_grace_at {
                     if now.saturating_duration_since(left_at) >= Duration::from_millis(220) {
                         mon.interaction.ios_leave_grace_at = None;
@@ -510,6 +659,10 @@ impl AppState {
         let _ = mon;
         if self.config.trigger.hide_in_fullscreen && self.sys.dash.fullscreen_active {
             self.enter_fullscreen_freeze();
+            return;
+        }
+        if self.sync_surface_size(idx) {
+            // Surface is growing to fit expanded hub; compositor will fire `configure` immediately
             return;
         }
         let mon = &mut self.surfaces[idx];
@@ -576,6 +729,7 @@ impl AppState {
             &self.lyrics,
             &self.shelf,
             &self.timer,
+            &self.ov,
             now,
             elapsed_sec,
         );
@@ -601,32 +755,23 @@ impl AppState {
             wl_surf.damage_buffer(dx0, dy0, dw, dh);
         }
 
-        let lyrics_active_60fps = !low_prof
-            && ((is_ios
-                && now_visible
-                && ((mon.island.is_open && mon.island.ios_tab == IosTab::Media)
-                    || (!mon.island.is_open && mon.island.ios_lyrics_mode))
-                && self.sys.dash.media_playing)
-                || (!is_ios
-                    && now_visible
-                    && !mon.island.settings_open
-                    && active_tab == TabId::Media
-                    && (self.cava.is_active() || self.sys.dash.media_playing)));
-        let compact_eq_anim = !low_prof
-            && is_ios
-            && now_visible
-            && !mon.island.is_open
-            && (self.sys.dash.media_playing || self.sys.utils.recording);
+        let pos_ms = (self.sys.dash.live_media_pos_sec() * 1000.0).round() as i64;
+        mon.last_drawn_lyric_key = Some(
+            self.lyrics
+                .active_line_key(pos_ms, self.sys.dash.live_media_progress()),
+        );
+
         let grace_pending = is_ios && mon.island.is_open && mon.interaction.ios_leave_grace_at.is_some();
-        let keep_animating = mon.island.is_animating()
+        // Only chain native-refresh `wl_surface::frame()` during short spring/theme morphs!
+        // Steady-state lyrics & compact EQ are paced cleanly at ~30 FPS (or line-change-only in Low-Profile)
+        // by the adaptive timer so 120/144/165Hz displays never hammer integrated GPUs!
+        let keep_native_fps = mon.island.is_animating()
             || theme_anim
             || self.theme.is_animating()
-            || lyrics_active_60fps
-            || compact_eq_anim
             || grace_pending;
         mon.needs_redraw = false;
 
-        if keep_animating {
+        if keep_native_fps {
             wl_surf.frame(qh, wl_surf.clone());
             mon.frame_pending = true;
         } else {
@@ -668,6 +813,56 @@ impl AppState {
         self.shelf.status_hint = Some(format!("Dragging {}…", item.display_name));
     }
 
+    fn begin_perf_win_edit(&mut self, idx: usize) {
+        for (i, s) in self.surfaces.iter_mut().enumerate() {
+            if i == idx {
+                s.island.perf_win_editing = true;
+                s.island.perf_win_buf = self.config.appearance.perf_graph_secs.to_string();
+                s.island.perf_win_select_all = true;
+                s.layer.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+                s.layer.commit();
+            } else if s.island.perf_win_editing {
+                s.island.perf_win_editing = false;
+                s.layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                s.layer.commit();
+            }
+        }
+    }
+
+    fn finish_perf_win_edit(&mut self, commit_val: bool) -> bool {
+        let mut changed = false;
+        let mut parsed_secs: Option<u16> = None;
+        for s in &mut self.surfaces {
+            if s.island.perf_win_editing {
+                if commit_val {
+                    if let Ok(v) = s.island.perf_win_buf.trim().parse::<u16>() {
+                        parsed_secs = Some(v.clamp(5, 600));
+                    }
+                }
+                s.island.perf_win_editing = false;
+                s.island.perf_win_select_all = false;
+                s.layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+                s.layer.commit();
+                changed = true;
+            }
+        }
+        if let Some(secs) = parsed_secs {
+            if self.config.appearance.perf_graph_secs != secs {
+                self.config.appearance.perf_graph_secs = secs;
+                self.save_config_silent();
+            }
+        }
+        changed
+    }
+
+    fn step_perf_win_secs(&mut self, delta: i32) {
+        self.finish_perf_win_edit(true);
+        let cur = self.config.appearance.perf_graph_secs as i32;
+        let next = (cur + delta).clamp(10, 600) as u16;
+        self.config.appearance.perf_graph_secs = next;
+        self.save_config_silent();
+    }
+
     fn execute_interactive_action(
         &mut self,
         idx: usize,
@@ -684,7 +879,11 @@ impl AppState {
                 self.surfaces[idx].island.toggle_settings(now, &self.config);
             }
             InteractiveId::IosSwitchTab(tab) => {
+                self.surfaces[idx].island.dragging_overview_win = None;
                 self.surfaces[idx].island.set_ios_tab(tab, now, &self.config);
+                if tab == IosTab::Overview {
+                    self.ov.refresh_if_due(true);
+                }
             }
             InteractiveId::IosExpandHub => {
                 // Choose the smartest default tab based on what's active on the pill!
@@ -720,6 +919,7 @@ impl AppState {
                         s.island.sync_config(&self.config, now);
                         s.last_input_region = None;
                     }
+                    for idx in 0..self.surfaces.len() { self.sync_surface_size(idx); }
                     self.schedule_all_redraws(qh);
                 }
             }
@@ -760,7 +960,7 @@ impl AppState {
                     .find(|t| t.id == id)
                 {
                     let pct = ((x - target.rect.x) / target.rect.w.max(1.0)).clamp(0.0, 1.0);
-                    self.config.appearance.ios_top_offset = (pct * 48.0).round().clamp(0.0, 48.0);
+                    let raw_off = (pct * 40.0).round(); self.config.appearance.ios_top_offset = if raw_off <= 1.0 { 0.0 } else { raw_off.clamp(0.0, 40.0) };
                     for s in &mut self.surfaces {
                         s.last_input_region = None;
                     }
@@ -777,6 +977,32 @@ impl AppState {
                 for s in &mut self.surfaces {
                     s.last_input_region = None;
                 }
+            }
+            InteractiveId::SetPerfLayout(layout) => {
+                self.config.appearance.perf_layout = layout;
+                self.save_config_silent();
+            }
+            InteractiveId::SetPerfWindow(secs) => {
+                self.finish_perf_win_edit(false);
+                self.config.appearance.perf_graph_secs = secs.clamp(5, 600);
+                self.save_config_silent();
+            }
+            InteractiveId::PerfWindowDec => {
+                self.step_perf_win_secs(-10);
+            }
+            InteractiveId::PerfWindowInc => {
+                self.step_perf_win_secs(10);
+            }
+            InteractiveId::PerfWindowInput => {
+                self.begin_perf_win_edit(idx);
+            }
+            InteractiveId::ToggleBgShapes => {
+                self.config.appearance.bg_shapes = !self.config.appearance.bg_shapes;
+                self.save_config_silent();
+            }
+            InteractiveId::ToggleOverviewFollow => {
+                self.config.trigger.overview_follow_moved = !self.config.trigger.overview_follow_moved;
+                self.save_config_silent();
             }
             InteractiveId::ToggleSmartAutoHide => {
                 self.config.trigger.smart_auto_hide = !self.config.trigger.smart_auto_hide;
@@ -805,7 +1031,7 @@ impl AppState {
                     }
                 }
                 self.save_config_silent();
-                self.schedule_all_redraws(qh);
+                self.rebuild_layer_surfaces(qh);
             }
             InteractiveId::CycleLyricsProvider => {
                 let cur = LyricsProviderId::from_str_loose(&self.config.media.lyrics_provider);
@@ -957,6 +1183,29 @@ impl AppState {
                     self.sys.seek_media(frac);
                 }
             }
+            InteractiveId::OverviewFocusWs(ws_id) => {
+                if let Some((_, addr, _, _, _, true)) = self.surfaces[idx].island.dragging_overview_win.take() {
+                    self.ov.move_window_to_workspace(addr, ws_id, self.config.trigger.overview_follow_moved);
+                } else {
+                    self.surfaces[idx].island.dragging_overview_win = None;
+                    self.ov.switch_workspace(ws_id);
+                    self.surfaces[idx].island.set_open(false, now, &self.config);
+                }
+            }
+            InteractiveId::OverviewWinItem(win_i) => {
+                let snap = self.ov.snapshot();
+                if let Some(w) = snap.windows.get(win_i) {
+                    let pos = self.surfaces[idx].interaction.drag_start;
+                    self.surfaces[idx].island.dragging_overview_win =
+                        Some((win_i, w.address.clone(), w.class.clone(), pos, pos, false));
+                }
+            }
+            InteractiveId::OverviewCloseWin(win_i) => {
+                let snap = self.ov.snapshot();
+                if let Some(w) = snap.windows.get(win_i) {
+                    self.ov.close_window(w.address.clone());
+                }
+            }
         }
     }
 
@@ -1019,13 +1268,19 @@ impl AppState {
                 if let Some(idx) = self.resolve_target_monitor_index() {
                     if let Some(tab_name) = tab {
                         if self.config.mode.style == IslandMode::DynamicIsland {
-                            let ios_tab = match tab_name.to_ascii_lowercase().as_str() {
+                            let low = tab_name.to_ascii_lowercase();
+                            let ios_tab = match low.as_str() {
                                 "shelf" | "files" => Some(IosTab::Shelf),
                                 "tools" | "timer" | "utilities" => Some(IosTab::Tools),
                                 "settings" => Some(IosTab::Settings),
                                 "media" | "lyrics" => Some(IosTab::Media),
+                                "overview" | "ws" | "workspaces" => Some(IosTab::Overview),
+                                "performance" | "perf" => Some(IosTab::Performance),
                                 _ => None,
                             };
+                            if matches!(low.as_str(), "overview" | "ws" | "workspaces") {
+                                self.ov.refresh_if_due(true);
+                            }
                             if let Some(t) = ios_tab {
                                 self.surfaces[idx].island.set_ios_tab(t, now, &self.config);
                             }
@@ -1191,6 +1446,67 @@ impl AppState {
                     message: "toggled settings".into(),
                 }
             }
+            IpcCommand::ToggleTab { tab } => {
+                let low = tab.to_ascii_lowercase();
+                if let Some(idx) = self.resolve_target_monitor_index() {
+                    if self.config.mode.style == IslandMode::DynamicIsland {
+                        let target = match low.as_str() {
+                            "media" | "lyrics" => IosTab::Media,
+                            "overview" | "ws" | "workspaces" => IosTab::Overview,
+                            "performance" | "perf" => IosTab::Performance,
+                            "shelf" | "files" => IosTab::Shelf,
+                            "tools" | "timer" | "utilities" | "utils" => IosTab::Tools,
+                            "settings" => IosTab::Settings,
+                            "dash" | "dashboard" => IosTab::Media,
+                            _ => IosTab::Media,
+                        };
+                        let closing = self.surfaces[idx].island.is_open
+                            && self.surfaces[idx].island.ios_tab == target;
+                        if closing {
+                            self.surfaces[idx].island.set_open(false, now, &self.config);
+                        } else {
+                            if target == IosTab::Overview {
+                                self.ov.refresh_if_due(true);
+                            }
+                            self.surfaces[idx].island.set_ios_tab(target, now, &self.config);
+                            self.surfaces[idx].island.set_open(true, now, &self.config);
+                        }
+                    } else {
+                        let wanted = match low.as_str() {
+                            "dash" | "dashboard" | "overview" | "ws" => Some(TabId::Dash),
+                            "media" | "lyrics" => Some(TabId::Media),
+                            "performance" | "perf" => Some(TabId::Performance),
+                            "utilities" | "utils" | "tools" | "shelf" => Some(TabId::Utilities),
+                            _ => None,
+                        };
+                        if let Some(tid) = wanted {
+                            if let Some(pos) = self.config.tabs.order.iter().position(|t| *t == tid) {
+                                let closing = self.surfaces[idx].island.is_open
+                                    && !self.surfaces[idx].island.settings_open
+                                    && self.surfaces[idx].island.active_tab == pos;
+                                if closing {
+                                    self.surfaces[idx].island.set_open(false, now, &self.config);
+                                } else {
+                                    self.surfaces[idx].island.set_tab(pos, now, &self.config);
+                                    self.surfaces[idx].island.set_open(true, now, &self.config);
+                                }
+                            }
+                        }
+                    }
+                    let is_open = self.surfaces[idx].island.is_open;
+                    let geom = self.surfaces[idx]
+                        .island
+                        .panel_geometry(self.surfaces[idx].width as f32, &self.config);
+                    self.surfaces[idx]
+                        .interaction
+                        .on_external_open_changed(is_open, geom, &self.config);
+                    self.schedule_redraw(idx, qh);
+                }
+                IpcResponse {
+                    ok: true,
+                    message: format!("toggled tab: {low}"),
+                }
+            }
             IpcCommand::Opacity { percent } => {
                 self.config.appearance.opacity = (percent as f32 / 100.0).clamp(0.25, 1.0);
                 self.save_config_silent();
@@ -1206,15 +1522,20 @@ impl AppState {
                     "off" | "false" | "0" => false,
                     _ => !self.config.appearance.low_profile,
                 };
+                let changed = self.config.appearance.low_profile != next;
                 self.config.appearance.low_profile = next;
                 if next {
                     self.cava.set_active(false);
                 }
                 self.save_config_silent();
-                self.schedule_all_redraws(qh);
+                if changed {
+                    self.rebuild_layer_surfaces(qh);
+                } else {
+                    self.schedule_all_redraws(qh);
+                }
                 IpcResponse {
                     ok: true,
-                    message: format!("low_profile: {}", if next { "on (0% GPU eco)" } else { "off" }),
+                    message: format!("low_profile: {}", if next { "on (0% GPU eco, blur disabled)" } else { "off" }),
                 }
             }
             IpcCommand::TopOffset { pixels } => {
@@ -1462,6 +1783,9 @@ pub fn run_daemon() -> Result<()> {
         layer_shell: LayerShell::bind(&globals, &qh)
             .context("zwlr_layer_shell_v1 not available on this compositor")?,
         pointer: None,
+        keyboard: None,
+        cursor_shape_manager: CursorShapeManager::bind(&globals, &qh).ok(),
+        cursor_shape_device: None,
         last_press_serial: 0,
         dnd: DndState {
             manager: dnd_manager,
@@ -1482,6 +1806,8 @@ pub fn run_daemon() -> Result<()> {
         lyrics,
         shelf: FileShelf::default(),
         timer: FocusTimer::default(),
+        ov: OverviewBackend::new(),
+        last_cap_gen: 0,
         started_at: Instant::now(),
         surfaces: Vec::new(),
         last_active_output: None,
@@ -1584,15 +1910,35 @@ pub fn run_daemon() -> Result<()> {
             let theme_changed = state
                 .theme
                 .check_file_changed(&state.config.resolved_palette_path(), now);
-            let timer_ticked = state.timer.tick(now);
+            let mut shelf_added = false;
+            for p in state.sys.take_pending_shelf_paths() {
+                if state.shelf.add_path(p) {
+                    shelf_added = true;
+                }
+            }
+            let timer_ticked = state.timer.tick(now) || shelf_added;
+            state.fonts.unload_idle_fonts(now);
             state.sys.sync_recorder_state();
 
             let is_ios = state.config.mode.style == IslandMode::DynamicIsland;
             let any_visible = state.surfaces.iter().any(|s| s.island.is_visible(&state.config));
             let any_manual_hidden = state.surfaces.iter().all(|s| s.island.manual_hidden);
+            let any_perf_open = is_ios
+                && state
+                    .surfaces
+                    .iter()
+                    .any(|s| s.island.is_open && s.island.ios_tab == IosTab::Performance);
             let ios_poll_changed = if is_ios && !any_manual_hidden {
-                let interval = if low_prof { 2200 } else if any_visible { 700 } else { 1250 };
-                state.sys.poll_dash_if_due(false, interval, low_prof)
+                let interval = if any_perf_open {
+                    550
+                } else if low_prof {
+                    2200
+                } else if any_visible {
+                    700
+                } else {
+                    1250
+                };
+                state.sys.poll_dash_if_due(any_perf_open, interval, low_prof)
             } else {
                 false
             };
@@ -1622,46 +1968,98 @@ pub fn run_daemon() -> Result<()> {
             if !any_cava_needed {
                 state.cava.set_active(false);
             }
+            let any_overview_open = is_ios
+                && state
+                    .surfaces
+                    .iter()
+                    .any(|s| s.island.is_open && s.island.ios_tab == IosTab::Overview);
+            state.ov.set_capture_active(any_overview_open);
+            let cur_cap_gen = state.ov.capture_generation();
+            let cap_updated = any_overview_open && cur_cap_gen != state.last_cap_gen;
+            if cap_updated {
+                state.last_cap_gen = cur_cap_gen;
+            }
 
-            // Detect if Low-Profile mode is actively showing lyrics (pace cleanly at ~4 FPS!)
-            let low_prof_lyrics_visible = low_prof
-                && state.sys.dash.media_playing
-                && state.surfaces.iter().any(|s| {
-                    s.island.is_visible(&state.config)
-                        && ((is_ios
-                            && ((s.island.is_open && s.island.ios_tab == IosTab::Media)
-                                || (!s.island.is_open && s.island.ios_lyrics_mode)))
-                            || (!is_ios
-                                && !s.island.settings_open
-                                && state.config.tabs.order.get(s.island.active_tab).copied()
-                                    == Some(TabId::Media)))
-                });
+            let pos_ms = (state.sys.dash.live_media_pos_sec() * 1000.0).round() as i64;
+            let cur_lyric_key = state
+                .lyrics
+                .active_line_key(pos_ms, state.sys.dash.live_media_progress());
+
+            let mut want_30fps_cadence = false;
+            let mut any_low_prof_lyrics = false;
 
             for idx in 0..state.surfaces.len() {
-                let s = &state.surfaces[idx];
-                if s.island.manual_hidden && s.committed_hidden && !s.island.is_animating() {
-                    continue;
-                }
-                let need_wake_check = is_ios
-                    && (!s.committed_hidden
-                        || ios_poll_changed
-                        || timer_ticked
-                        || theme_changed
-                        || (!low_prof && state.sys.dash.media_playing)
-                        || state.sys.utils.recording
-                        || state.sys.active_osd_live().is_some());
-                if low_prof_lyrics_visible
-                    || need_wake_check
-                    || theme_changed
-                    || timer_ticked
-                    || (!low_prof && s.island.is_visible(&state.config))
-                {
+                let should_redraw = {
+                    let s = &state.surfaces[idx];
+                    if s.island.manual_hidden && s.committed_hidden && !s.island.is_animating() {
+                        false
+                    } else {
+                        let vis = s.island.is_visible(&state.config);
+                        let active_tab = state
+                            .config
+                            .tabs
+                            .order
+                            .get(s.island.active_tab)
+                            .copied()
+                            .unwrap_or(TabId::Dash);
+                        let showing_lyrics = vis
+                            && state.sys.dash.media_playing
+                            && ((is_ios
+                                && ((s.island.is_open && s.island.ios_tab == IosTab::Media)
+                                    || (!s.island.is_open && s.island.ios_lyrics_mode)))
+                                || (!is_ios && !s.island.settings_open && active_tab == TabId::Media));
+                        let showing_compact_anim = is_ios
+                            && vis
+                            && !s.island.is_open
+                            && (state.sys.dash.media_playing || state.sys.utils.recording);
+
+                        if low_prof {
+                            if showing_lyrics {
+                                any_low_prof_lyrics = true;
+                            }
+                            let lyric_line_changed =
+                                showing_lyrics && s.last_drawn_lyric_key != Some(cur_lyric_key);
+                            lyric_line_changed
+                                || ios_poll_changed
+                                || timer_ticked
+                                || theme_changed
+                                || cap_updated
+                                || state.sys.utils.recording
+                                || state.sys.active_osd_live().is_some()
+                        } else {
+                            if showing_lyrics || showing_compact_anim || state.cava.is_active() {
+                                want_30fps_cadence = true;
+                            }
+                            let need_wake_check = is_ios
+                                && (!s.committed_hidden
+                                    || ios_poll_changed
+                                    || timer_ticked
+                                    || theme_changed
+                                    || state.sys.dash.media_playing
+                                    || state.sys.utils.recording
+                                    || state.sys.active_osd_live().is_some());
+                            want_30fps_cadence
+                                || need_wake_check
+                                || theme_changed
+                                || cap_updated
+                                || timer_ticked
+                                || vis
+                        }
+                    }
+                };
+                if should_redraw {
                     state.schedule_redraw(idx, &qh_timer);
                 }
             }
 
-            let next_ms = if low_prof_lyrics_visible {
-                250
+            let next_ms = if !low_prof && want_30fps_cadence {
+                33 // Crisp 30 FPS steady-state lyrics/EQ (never 144/165Hz iGPU burn!)
+            } else if any_perf_open {
+                550 // Smooth continuous rolling graph updates while Perf tab is open
+            } else if any_overview_open {
+                500 // Gentle Overview preview check (0% CPU/GPU when closed!)
+            } else if low_prof && any_low_prof_lyrics {
+                350 // Pure CPU line-change check (0 Wayland/GPU commits between lyric lines!)
             } else if low_prof {
                 1000
             } else {
@@ -1672,7 +2070,7 @@ pub fn run_daemon() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to register 1Hz timer: {:?}", e))?;
 
     info!(
-        "rustxia-island v0.8.0 running (mode={}, opacity={}%)",
+        concat!("rustxia-island v", env!("CARGO_PKG_VERSION"), " running (mode={}, opacity={}%)"),
         app.config.mode.style.label(),
         (app.config.appearance.opacity * 100.0).round() as u8
     );
@@ -2118,7 +2516,7 @@ impl LayerShellHandler for AppState {
         }
         let id = layer.wl_surface().id().protocol_id();
         if let Some(idx) = self.surfaces.iter().position(|s| s.surface_id() == id) {
-            let (def_w, def_h) = self.desired_surface_size();
+            let (def_w, def_h) = self.desired_surface_size_for(self.surfaces[idx].island.is_open, self.surfaces[idx].island.drag_over_active, self.surfaces[idx].island.ios_tab);
             let mon = &mut self.surfaces[idx];
             mon.width = if configure.new_size.0 > 0 {
                 configure.new_size.0
@@ -2160,8 +2558,14 @@ impl SeatHandler for AppState {
     ) {
         if capability == Capability::Pointer && self.pointer.is_none() {
             if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) {
+                if let Some(ref csm) = self.cursor_shape_manager {
+                    self.cursor_shape_device = Some(csm.get_shape_device(&ptr, qh));
+                }
                 self.pointer = Some(ptr);
             }
+        }
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = Some(seat.get_keyboard(qh, ()));
         }
         if self.dnd.device.is_none() {
             if let Some(mgr) = &self.dnd.manager {
@@ -2178,8 +2582,16 @@ impl SeatHandler for AppState {
         capability: Capability,
     ) {
         if capability == Capability::Pointer {
+            if let Some(dev) = self.cursor_shape_device.take() {
+                dev.destroy();
+            }
             if let Some(ptr) = self.pointer.take() {
                 ptr.release();
+            }
+        }
+        if capability == Capability::Keyboard {
+            if let Some(kb) = self.keyboard.take() {
+                kb.release();
             }
         }
     }
@@ -2212,7 +2624,10 @@ impl PointerHandler for AppState {
             let mut dirty = false;
 
             match event.kind {
-                PointerEventKind::Enter { .. } => {
+                PointerEventKind::Enter { serial } => {
+                    if let Some(ref dev) = self.cursor_shape_device {
+                        dev.set_shape(serial, CursorShape::Default);
+                    }
                     self.last_active_output = Some(self.surfaces[idx].output_name.clone());
                     let action = self.surfaces[idx]
                         .interaction
@@ -2225,15 +2640,25 @@ impl PointerHandler for AppState {
                 PointerEventKind::Leave { .. } => {
                     self.surfaces[idx].island.hovered_target = None;
                     self.surfaces[idx].island.active_slider = None;
-                    let action = self.surfaces[idx].interaction.on_pointer_leave(&self.config, now);
-                    if let InteractionAction::SetOpen(open) = action {
-                        self.surfaces[idx].island.set_open(open, now, &self.config);
+                    if self.surfaces[idx].island.dragging_overview_win.is_none() {
+                        let action = self.surfaces[idx].interaction.on_pointer_leave(&self.config, now);
+                        if let InteractionAction::SetOpen(open) = action {
+                            self.surfaces[idx].island.set_open(open, now, &self.config);
+                        }
                     }
                     dirty = true;
                 }
                 PointerEventKind::Motion { .. } => {
-                    // Check if user is left-dragging on the detached bubble / multi-activity pill to switch Pomodoro <-> Recording
-                    if self.surfaces[idx].interaction.secondary_drag_active {
+                    if let Some((_, _, _, origin, ref mut cur_pos, ref mut is_drag)) =
+                        self.surfaces[idx].island.dragging_overview_win
+                    {
+                        *cur_pos = (x, y);
+                        if (x - origin.0).hypot(y - origin.1) > 6.0 {
+                            *is_drag = true;
+                        }
+                        self.surfaces[idx].interaction.ios_leave_grace_at = None;
+                        dirty = true;
+                    } else if self.surfaces[idx].interaction.secondary_drag_active {
                         let (ox, oy) = self.surfaces[idx].interaction.secondary_drag_origin;
                         let dx = x - ox;
                         let dy = y - oy;
@@ -2313,6 +2738,11 @@ impl PointerHandler for AppState {
                         .find(|t| t.rect.contains(x, y))
                         .copied();
 
+                    if hit.map(|t| t.id) != Some(InteractiveId::PerfWindowInput)
+                        && self.finish_perf_win_edit(true)
+                    {
+                        dirty = true;
+                    }
                     if let Some(target) = hit {
                         // Don't spawn ripples in Low-Profile mode or on tab/mode switches
                         if !self.config.appearance.low_profile && !matches!(
@@ -2323,6 +2753,8 @@ impl PointerHandler for AppState {
                                 | InteractiveId::SwitchMode(_)
                                 | InteractiveId::IosExpandHub
                                 | InteractiveId::IosBubbleClick
+                                | InteractiveId::OverviewWinItem(_)
+                                | InteractiveId::OverviewFocusWs(_)
                         ) {
                             self.surfaces[idx]
                                 .island
@@ -2418,11 +2850,74 @@ impl PointerHandler for AppState {
                     }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_MIDDLE => {
-                    self.sys.reset_calendar_today();
+                    if self.config.mode.style == IslandMode::DynamicIsland {
+                        let closing = self.surfaces[idx].island.is_open
+                            && self.surfaces[idx].island.ios_tab == IosTab::Overview;
+                        if closing {
+                            self.surfaces[idx].island.set_open(false, now, &self.config);
+                        } else {
+                            self.ov.refresh_if_due(true);
+                            self.surfaces[idx]
+                                .island
+                                .set_ios_tab(IosTab::Overview, now, &self.config);
+                            self.surfaces[idx].island.set_open(true, now, &self.config);
+                        }
+                    } else {
+                        self.sys.reset_calendar_today();
+                    }
                     dirty = true;
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
                     self.surfaces[idx].island.active_slider = None;
+                    if let Some((win_i, addr, _, _, drag_pos, was_dragged)) =
+                        self.surfaces[idx].island.dragging_overview_win.take()
+                    {
+                        let snap = self.ov.snapshot();
+                        if was_dragged {
+                            let drop_pt = if x > 0.5 || y > 0.5 { (x, y) } else { drag_pos };
+                            let src_ws = snap.windows.get(win_i).map(|w| w.workspace_id).unwrap_or(-1);
+                            // Check if dropped onto another window in the SAME workspace -> atomic swap!
+                            let target_win = self.surfaces[idx]
+                                .island
+                                .hit_targets
+                                .iter()
+                                .rev()
+                                .find_map(|t| match t.id {
+                                    InteractiveId::OverviewWinItem(di)
+                                        if di != win_i && t.rect.contains(drop_pt.0, drop_pt.1) =>
+                                    {
+                                        snap.windows.get(di).cloned()
+                                    }
+                                    _ => None,
+                                });
+                            if let Some(dst_w) = target_win {
+                                if dst_w.workspace_id == src_ws {
+                                    self.ov.swap_windows(addr, dst_w.address);
+                                } else {
+                                    self.ov.move_window_to_workspace(addr, dst_w.workspace_id, self.config.trigger.overview_follow_moved);
+                                }
+                            } else if let Some(ws_id) = self.surfaces[idx]
+                                .island
+                                .hit_targets
+                                .iter()
+                                .find_map(|t| match t.id {
+                                    InteractiveId::OverviewFocusWs(id)
+                                        if t.rect.contains(drop_pt.0, drop_pt.1) =>
+                                    {
+                                        Some(id)
+                                    }
+                                    _ => None,
+                                })
+                            {
+                                self.ov.move_window_to_workspace(addr, ws_id, self.config.trigger.overview_follow_moved);
+                            }
+                        } else {
+                            let ws_id = snap.windows.get(win_i).map(|w| w.workspace_id).unwrap_or(1);
+                            self.surfaces[idx].island.set_open(false, now, &self.config);
+                            self.ov.focus_window(addr, ws_id);
+                        }
+                        dirty = true;
+                    }
                     // If user clicked a Shelf item without dragging, open it with xdg-open
                     if let Some(item_i) = self.surfaces[idx].interaction.shelf_drag_candidate.take() {
                         self.shelf.open_item(item_i);
@@ -2462,6 +2957,33 @@ impl PointerHandler for AppState {
                         v_delta
                     };
 
+                    let on_ios_tab_bar = self.config.mode.style == IslandMode::DynamicIsland
+                        && self.surfaces[idx].island.is_open
+                        && (matches!(
+                            self.surfaces[idx].island.hovered_target,
+                            Some(InteractiveId::IosSwitchTab(_))
+                        ) || (x >= geom.x
+                            && x <= geom.x + geom.width
+                            && y >= geom.y
+                            && y < geom.y + 54.0));
+
+                    if self.config.mode.style == IslandMode::DynamicIsland
+                        && self.surfaces[idx].island.is_open
+                        && self.surfaces[idx].island.ios_tab == IosTab::Shelf
+                        && !on_ios_tab_bar
+                        && y >= geom.y + 54.0
+                        && delta.abs() > 0.1
+                    {
+                        let max_off = self.shelf.items.len().saturating_sub(1);
+                        if delta > 0.0 {
+                            self.surfaces[idx].island.shelf_scroll_offset =
+                                (self.surfaces[idx].island.shelf_scroll_offset + 1).min(max_off);
+                        } else {
+                            self.surfaces[idx].island.shelf_scroll_offset =
+                                self.surfaces[idx].island.shelf_scroll_offset.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else {
                     match self.surfaces[idx].island.hovered_target {
                         Some(InteractiveId::SliderVolume) => {
                             let step = if delta < 0.0 { 0.05 } else { -0.05 };
@@ -2485,6 +3007,15 @@ impl PointerHandler for AppState {
                             self.config.appearance.rounding =
                                 (self.config.appearance.rounding + step).clamp(0.0, 36.0);
                             self.save_config_silent();
+                            dirty = true;
+                        }
+                        Some(
+                            InteractiveId::PerfWindowInput
+                            | InteractiveId::PerfWindowDec
+                            | InteractiveId::PerfWindowInc,
+                        ) => {
+                            let step = if delta < 0.0 { 10 } else { -10 };
+                            self.step_perf_win_secs(step);
                             dirty = true;
                         }
                         Some(InteractiveId::SliderTopOffset) => {
@@ -2549,7 +3080,7 @@ impl PointerHandler for AppState {
                             } else {
                                 let tab_rects =
                                     self.surfaces[idx].island.tab_rects(surface_w, &self.config);
-                                if tab_rects.iter().any(|r| r.contains(x, y)) {
+                                if on_ios_tab_bar || tab_rects.iter().any(|r| r.contains(x, y)) {
                                     if delta > 0.5 {
                                         self.surfaces[idx].island.step_tab(1, now, &self.config);
                                         dirty = true;
@@ -2561,6 +3092,7 @@ impl PointerHandler for AppState {
                             }
                         }
                     }
+                    }
                 }
                 _ => {}
             }
@@ -2568,6 +3100,122 @@ impl PointerHandler for AppState {
             if dirty {
                 self.schedule_redraw(idx, qh);
             }
+        }
+    }
+}
+
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for AppState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
+                let Some(idx) = state.surfaces.iter().position(|s| s.island.perf_win_editing) else {
+                    return;
+                };
+                let digit = match key {
+                    2 => Some('1'),
+                    3 => Some('2'),
+                    4 => Some('3'),
+                    5 => Some('4'),
+                    6 => Some('5'),
+                    7 => Some('6'),
+                    8 => Some('7'),
+                    9 => Some('8'),
+                    10 => Some('9'),
+                    11 => Some('0'),
+                    71 => Some('7'),
+                    72 => Some('8'),
+                    73 => Some('9'),
+                    75 => Some('4'),
+                    76 => Some('5'),
+                    77 => Some('6'),
+                    79 => Some('1'),
+                    80 => Some('2'),
+                    81 => Some('3'),
+                    82 => Some('0'),
+                    _ => None,
+                };
+                if let Some(ch) = digit {
+                    let isl = &mut state.surfaces[idx].island;
+                    if isl.perf_win_select_all {
+                        isl.perf_win_buf.clear();
+                        isl.perf_win_select_all = false;
+                    }
+                    if isl.perf_win_buf.len() < 3 {
+                        isl.perf_win_buf.push(ch);
+                    }
+                    state.schedule_redraw(idx, qh);
+                    return;
+                }
+                match key {
+                    14 | 111 => {
+                        let isl = &mut state.surfaces[idx].island;
+                        if isl.perf_win_select_all {
+                            isl.perf_win_buf.clear();
+                            isl.perf_win_select_all = false;
+                        } else {
+                            isl.perf_win_buf.pop();
+                        }
+                        state.schedule_redraw(idx, qh);
+                    }
+                    28 | 96 => {
+                        state.finish_perf_win_edit(true);
+                        state.schedule_redraw(idx, qh);
+                    }
+                    1 => {
+                        state.finish_perf_win_edit(false);
+                        state.schedule_redraw(idx, qh);
+                    }
+                    103 | 106 | 13 | 78 => {
+                        let cur = state.surfaces[idx]
+                            .island
+                            .perf_win_buf
+                            .trim()
+                            .parse::<i32>()
+                            .unwrap_or(state.config.appearance.perf_graph_secs as i32);
+                        let next = (cur + 10).clamp(10, 600) as u16;
+                        state.config.appearance.perf_graph_secs = next;
+                        state.save_config_silent();
+                        let isl = &mut state.surfaces[idx].island;
+                        isl.perf_win_buf = next.to_string();
+                        isl.perf_win_select_all = false;
+                        state.schedule_redraw(idx, qh);
+                    }
+                    108 | 105 | 12 | 74 => {
+                        let cur = state.surfaces[idx]
+                            .island
+                            .perf_win_buf
+                            .trim()
+                            .parse::<i32>()
+                            .unwrap_or(state.config.appearance.perf_graph_secs as i32);
+                        let next = (cur - 10).clamp(10, 600) as u16;
+                        state.config.appearance.perf_graph_secs = next;
+                        state.save_config_silent();
+                        let isl = &mut state.surfaces[idx].island;
+                        isl.perf_win_buf = next.to_string();
+                        isl.perf_win_select_all = false;
+                        state.schedule_redraw(idx, qh);
+                    }
+                    _ => {}
+                }
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                if state.finish_perf_win_edit(true) {
+                    state.schedule_all_redraws(qh);
+                }
+            }
+            _ => {}
         }
     }
 }
